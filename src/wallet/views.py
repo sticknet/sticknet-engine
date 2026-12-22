@@ -19,7 +19,9 @@ class VerifySiwe(APIView):
         message = request.data['message']
         signature = request.data['signature']
         try:
-            siwe_message = SiweMessage(message)
+            # siwe>=2 is a pydantic model: the positional constructor raises TypeError, which this try turned
+            # into {"correct": False} for every sign-in. from_message() parses the EIP-4361 text.
+            siwe_message = SiweMessage.from_message(message)
             request.session['address'] = siwe_message.address
             request.session['chain_id'] = siwe_message.chain_id
             siwe_message.verify(signature=signature)
