@@ -13,6 +13,7 @@ from stick_protocol.models import DecryptionSenderKey, EncryptionSenderKey
 from notifications.models import Notification
 from django.db.models import Q
 from django.contrib.auth.hashers import make_password, check_password
+from keys.protocol import update_chain_step
 
 
 class GroupViewSet(viewsets.ModelViewSet):
@@ -174,11 +175,7 @@ class InviteMembers(APIView):
         if not request.user in group.admins.all():
             return Response(status=status.HTTP_401_UNAUTHORIZED)
         stick_id = request.data['data']['stick_id']
-        party_id = stick_id[:36]
-        chain_id = stick_id[36:]
-        key = EncryptionSenderKey.objects.get(party_id=party_id, chain_id=chain_id, user=request.user)
-        key.step = request.data['chain_step']
-        key.save()
+        update_chain_step(request, stick_id)
         for id in request.data['to_user']:
             member = User.objects.get(id=id)
             member.invited_groups.add(group_id)

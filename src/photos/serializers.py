@@ -8,8 +8,8 @@ from groups.serializers import GroupSerializer, CipherSerializer
 from notifications.push_notifications import PushNotification
 from sticknet.dynamic_fields import DynamicFieldsModelSerializer
 from django.db.models import Q
-from stick_protocol.models import EncryptionSenderKey
 from custom_storages import S3
+from keys.protocol import update_chain_step
 
 
 def get_album_cover(album, request):
@@ -144,11 +144,7 @@ class AlbumSerializer(DynamicFieldsModelSerializer):
         instance.save()
 
         # UPDATE CHAIN STEP
-        party_id = stick_id[:36]
-        chain_id = stick_id[36:]
-        key = EncryptionSenderKey.objects.get(party_id=party_id, chain_id=chain_id, user=self.context['request'].user)
-        key.step = self.context['request'].data['chain_step']
-        key.save()
+        update_chain_step(self.context['request'], stick_id)
         return instance
 
 
@@ -309,11 +305,7 @@ class ImageSerializer(DynamicFieldsModelSerializer):
         # UPDATE CHAIN STEP
         if 'chain_step' in self.context['request'].data:
             stick_id = self.context['request'].data['stick_id']
-            party_id = stick_id[:36]
-            chain_id = stick_id[36:]
-            key = EncryptionSenderKey.objects.get(party_id=party_id, chain_id=chain_id, user=self.context['request'].user)
-            key.step = self.context['request'].data['chain_step']
-            key.save()
+            update_chain_step(self.context['request'], stick_id)
         return instance
 
     def get_id(self, obj):

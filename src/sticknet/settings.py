@@ -201,6 +201,27 @@ REST_KNOX = {
     'TOKEN_TTL': None
 }
 
+# ---- Audit remediation -----------------------------------------------------------------------------------------------
+# Authorisation and metering on the PreKeyBundle endpoints start in shadow mode: the check runs on every request and
+# logs its decision to the `sticknet.audit` logger, but nothing is denied until the matching variable is set to "1".
+ENFORCE_BUNDLE_AUTH = os.environ.get('ENFORCE_BUNDLE_AUTH', '0') == '1'
+ENFORCE_BUNDLE_THROTTLE = os.environ.get('ENFORCE_BUNDLE_THROTTLE', '0') == '1'
+BUNDLE_THROTTLE_RATE = os.environ.get('BUNDLE_THROTTLE_RATE', '60/min')
+REST_FRAMEWORK['DEFAULT_THROTTLE_RATES'] = {'bundle': BUNDLE_THROTTLE_RATE}
+
+# Password attempts: after PASSWORD_MAX_ATTEMPTS failures the account's password checks (login, web login,
+# verify-password, change-password) are refused for PASSWORD_BLOCK_MINUTES; the counter re-arms when the block ends.
+PASSWORD_MAX_ATTEMPTS = 15
+PASSWORD_BLOCK_MINUTES = 10
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {'audit': {'format': '%(asctime)s %(levelname)s %(name)s %(message)s'}},
+    'handlers': {'audit_console': {'class': 'logging.StreamHandler', 'formatter': 'audit'}},
+    'loggers': {'sticknet.audit': {'handlers': ['audit_console'], 'level': 'INFO', 'propagate': False}},
+}
+
 DATA_UPLOAD_MAX_MEMORY_SIZE = None
 
 AUTH_USER_MODEL = 'users.User'

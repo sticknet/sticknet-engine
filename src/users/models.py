@@ -1,6 +1,8 @@
 import uuid
 
+from django.conf import settings
 from django.db import models
+from django.utils import timezone
 from django.contrib.auth.models import AbstractUser
 from django.utils.translation import gettext_lazy as _
 from django.contrib.postgres.fields import ArrayField
@@ -182,6 +184,37 @@ class User(AbstractUser):
         for file in self.chat_audios.all():
             file.delete()
         super(User, self).delete(using, keep_parents)
+
+    # ---- password attempt limiting -------------------------------------------------------------------------------
+    def password_block_remaining(self):
+        """
+        Minutes left on a password lockout, 0 when the account is not locked. An expired lockout is cleared here, so
+        the failure counter re-arms for the next window instead of staying stuck above the threshold.
+        """
+        if not self.password_block_time:
+            return 0
+        elapsed_minutes = int((timezone.now() - self.password_block_time).total_seconds() // 60)
+        remaining = settings.PASSWORD_BLOCK_MINUTES - elapsed_minutes
+        if remaining > 0:
+            return remaining
+        self.password_trials = 0
+        self.password_block_time = None
+        self.save(update_fields=['password_trials', 'password_block_time'])
+        return 0
+
+    def record_password_failure(self):
+        """Counts a failed password check; returns True when this failure locks the account."""
+        self.password_trials += 1
+        blocked = self.password_trials >= settings.PASSWORD_MAX_ATTEMPTS
+        if blocked:
+            self.password_block_time = timezone.now()
+        self.save(update_fields=['password_trials', 'password_block_time'])
+        return blocked
+
+    def record_password_success(self):
+        self.password_trials = 0
+        self.password_block_time = None
+        self.save(update_fields=['password_trials', 'password_block_time'])
 
     def get_groups(self):
         return self.groups.all()

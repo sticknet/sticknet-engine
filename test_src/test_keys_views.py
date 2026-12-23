@@ -4,8 +4,15 @@ from rest_framework.test import APITestCase
 from stick_protocol.models import EncryptionSenderKey, IdentityKey, SignedPreKey, PreKey, DecryptionSenderKey, Party, \
     PendingKey
 from groups.models import Group, Cipher
-from knox.crypto import create_token_string, hash_token, create_salt_string
+import secrets
+from knox.crypto import create_token_string, hash_token
 from photos.models import Image
+
+
+# The client sends an Argon2 hash of the password and its salt; the server only stores and compares them, so any
+# string works as a fixture.
+TEST_PASSWORD_HASH = 'test-fixture-password-hash-not-a-credential'
+TEST_PASSWORD_SALT = 'test-fixture-password-salt'
 
 
 def set_up_user(self):
@@ -50,8 +57,8 @@ class TestUploadPreKeyBundle(APITestCase):
         self.user = User.objects.create(username='alice123', phone='+16501119999', phone_hash='AX(*$',
                                         finished_registration=False)
         token = create_token_string()
-        salt = create_salt_string()
-        hash = hash_token(token, salt)
+        salt = secrets.token_hex(8)
+        hash = hash_token(token)
         LimitedAccessToken.objects.create(hash=hash, salt=salt, auth_id='+16501119999')
         self.client.credentials(HTTP_AUTHORIZATION=token)
 
@@ -66,8 +73,8 @@ class TestUploadPreKeyBundle(APITestCase):
         self.assertEqual(
             SignedPreKey.objects.filter(user=self.user, key_id=upload_pkb_body['signed_pre_key']['id']).exists(), True)
         self.assertEqual(PreKey.objects.filter(user=self.user).count(), 10)
-        self.assertEqual(updated_user.password_salt, 'd9Vmgv7VlM3QbtHH3yAaLure2CrGUoPu9PUcScyyN6E=')
-        self.assertEqual(updated_user.check_password('uxPYx2/8Jlm9QDRMS+tP3aH+WSLA27/n0NlHILE3I/M='), True)
+        self.assertEqual(updated_user.password_salt, TEST_PASSWORD_SALT)
+        self.assertEqual(updated_user.check_password(TEST_PASSWORD_HASH), True)
         self.assertEqual(updated_user.one_time_id, 'b85fa317-0daa-4409-a1f1-5d56b384b22c')
         self.assertEqual(updated_user.local_id, 14892)
         self.assertEqual(updated_user.next_pre_key_id, 10)
@@ -343,12 +350,12 @@ class TestLogin(APITestCase):
         self.user.connections.add(user_1)
         user_1.connections.add(self.user)
         token = create_token_string()
-        salt = create_salt_string()
-        hash = hash_token(token, salt)
+        salt = secrets.token_hex(8)
+        hash = hash_token(token)
         LimitedAccessToken.objects.create(hash=hash, salt=salt, auth_id=self.user.phone)
         self.client.credentials(HTTP_AUTHORIZATION=token)
-        self.user.set_password('uxPYx2/8Jlm9QDRMS+tP3aH+WSLA27/n0NlHILE3I/M=')
-        self.user.password_salt = 'd9Vmgv7VlM3QbtHH3yAaLure2CrGUoPu9PUcScyyN6E='
+        self.user.set_password(TEST_PASSWORD_HASH)
+        self.user.password_salt = TEST_PASSWORD_SALT
         self.user.local_id = 14892
         self.user.save()
         ik = IdentityKey.objects.create(key_id=1, public='ik_public', cipher='ik_cipher', user=self.user,
@@ -375,7 +382,7 @@ class TestLogin(APITestCase):
     def test_login(self):
         response = self.client.post('/api/login/', {'phone': self.user.phone,
                                                     'device_id': 'XYZ', 'device_name': 'iPhone 13',
-                                                    'password_hash': 'uxPYx2/8Jlm9QDRMS+tP3aH+WSLA27/n0NlHILE3I/M='})
+                                                    'password_hash': TEST_PASSWORD_HASH})
         self.assertIn('user', response.data)
         self.assertEqual(len(response.data['token']), 64)
         self.assertEqual(response.data['correct'], True)
@@ -393,8 +400,8 @@ class TestChangePassword(APITestCase):
     # TODO: important to update (vault cipher)
     def setUp(self):
         set_up_user(self)
-        self.user.set_password('uxPYx2/8Jlm9QDRMS+tP3aH+WSLA27/n0NlHILE3I/M=')
-        self.user.password_salt = 'd9Vmgv7VlM3QbtHH3yAaLure2CrGUoPu9PUcScyyN6E='
+        self.user.set_password(TEST_PASSWORD_HASH)
+        self.user.password_salt = TEST_PASSWORD_SALT
         self.user.save()
         IdentityKey.objects.create(key_id=1, public='ik_public', cipher='ik_cipher', user=self.user,
                                    salt='ik_salt', active=True, timestamp=998)
@@ -405,7 +412,7 @@ class TestChangePassword(APITestCase):
         Device.objects.create(device_id='device_id', user=self.user, auth_token=self.auth_token[0])
 
     def test_change_password(self):
-        body = {'keys': {'current_pass': 'uxPYx2/8Jlm9QDRMS+tP3aH+WSLA27/n0NlHILE3I/M=', 'new_pass': 'new_pass',
+        body = {'keys': {'current_pass': TEST_PASSWORD_HASH, 'new_pass': 'new_pass',
                          'new_salt': 'new_salt',
                          'pre_keys': [{'id': 54, 'cipher': 'new_pk_cipher', 'salt': 'new_pk_salt'}],
                          'signed_pre_keys': [{'id': 3, 'cipher': 'new_spk_cipher', 'salt': 'new_spk_salt'}],
@@ -459,14 +466,14 @@ pre_keys = [{'salt': 'mGhTzJnNI6OsVAs9hgb5cTw3wXjlt4y5vHo7KJytNfg=',
              'public': 'BdnUUigOhty6bH9EwVZtTlhPvwJVPGzRjEmSYf2y+ZIB',
              'id': 9}]
 
-upload_pkb_body = {'password_hash': 'uxPYx2/8Jlm9QDRMS+tP3aH+WSLA27/n0NlHILE3I/M=',
+upload_pkb_body = {'password_hash': TEST_PASSWORD_HASH,
                    'identity_key': {
                        'cipher': 't3FqX6rzG3N4iDKpOmVP1T42NtaRAOd1DgpLam45MLgugbN1bxXSe8DqP6MAoeEWjpJLWSlRP4Ua6ZLlYwvdMQ==',
                        'salt': 'uMXjIuWSa/xJgbsRc7m1BkpOvwO6wAC1mKdCQYsncFY=', 'timestamp': 1672460231000, 'id': 23,
                        'public': 'BYqzx4D7PbzIM2ATmFXL3/NdpVb3pCgI60LgaQ+OFVxn'},
                    'local_id': 14892,
                    'pre_keys': pre_keys,
-                   'password_salt': 'd9Vmgv7VlM3QbtHH3yAaLure2CrGUoPu9PUcScyyN6E=',
+                   'password_salt': TEST_PASSWORD_SALT,
                    'one_time_id': 'b85fa317-0daa-4409-a1f1-5d56b384b22c',
                    'signed_pre_key': {
                        'signature': 'qlwi2G6VJDrtRCyv2u3NDbxOqSaSieJh7hXCwRZdTyKPS4tSEMKZzqvyykqEcotcFH7nArFujtcB6mK67zyGhA==',

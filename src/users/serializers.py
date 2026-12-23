@@ -7,13 +7,13 @@ else:
     from mock_custom_storages import S3
 from .models import ProfilePicture, User, ProfileCover
 from notifications.models import ConnectionRequest
-from stick_protocol.models import EncryptionSenderKey
 from groups.serializers import GroupSerializer, CipherSerializer
 from sticknet.dynamic_fields import DynamicFieldsModelSerializer
 from groups.models import Cipher, GroupRequest
 from photos.models import Blob
 from stick_protocol.models import Party
 import hashlib
+from keys.protocol import update_chain_step
 
 
 class ProfilePictureSerializer(serializers.ModelSerializer):
@@ -344,12 +344,7 @@ class UserSerializer(UserConnectionSerializer):
         # UPDATE CHAIN STEP
         if 'stick_id' in self.context['request'].data:
             stick_id = self.context['request'].data['stick_id']
-            party_id = stick_id[:36]
-            chain_id = stick_id[36:]
-            key = EncryptionSenderKey.objects.get(party_id=party_id, chain_id=chain_id,
-                                                  user=self.context['request'].user)
-            key.step = self.context['request'].data['chain_step']
-            key.save()
+            update_chain_step(self.context['request'], stick_id)
         return instance
 
     def get_images_count(self, obj):

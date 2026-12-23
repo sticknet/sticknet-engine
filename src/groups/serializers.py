@@ -3,9 +3,9 @@ from rest_framework import serializers
 
 from .models import Group, GroupCover, TempDisplayName, Cipher, GroupRequest
 from sticknet.dynamic_fields import DynamicFieldsModelSerializer
-from stick_protocol.models import EncryptionSenderKey
 from photos.models import Image
 from custom_storages import S3
+from keys.protocol import update_chain_step
 
 User = get_user_model()
 
@@ -188,11 +188,7 @@ class GroupSerializer(DynamicFieldsModelSerializer):
                 instance.cover.save()
 
         # UPDATE CHAIN STEP
-        party_id = stick_id[:36]
-        chain_id = stick_id[36:]
-        key = EncryptionSenderKey.objects.get(party_id=party_id, chain_id=chain_id, user=self.context['request'].user)
-        key.step = self.context['request'].data['chain_step']
-        key.save()
+        update_chain_step(self.context['request'], stick_id)
         instance.save()
         return instance
 

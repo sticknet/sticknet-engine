@@ -13,9 +13,9 @@ from .pagination import DynamicPagination
 from notifications.models import Notification
 from sticknet.dynamic_fields import DynamicFieldsViewMixin
 from django.db.models import Q
-from stick_protocol.models import EncryptionSenderKey
 from users.models import User
 from django.utils import timezone
+from keys.protocol import update_chain_step
 
 
 class ImageViewSet(viewsets.ModelViewSet):
@@ -722,11 +722,7 @@ class EditNote(APIView):
         note.text = request.data['cipher_text']
         note.save()
         stick_id = note.stick_id
-        party_id = stick_id[:36]
-        chain_id = stick_id[36:]
-        key = EncryptionSenderKey.objects.get(party_id=party_id, chain_id=chain_id, user=request.user)
-        key.step = request.data['chain_step']
-        key.save()
+        update_chain_step(request, stick_id)
         return Response(status=status.HTTP_200_OK)
 
 
