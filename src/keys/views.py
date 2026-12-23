@@ -1,8 +1,8 @@
-import json, datetime
+from django.conf import settings
+from django.db import transaction
 from rest_framework import permissions, generics, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
-from stick_protocol.stick_protocol import StickProtocol
 from knox.models import AuthToken
 
 from sticknet.settings import TESTING
@@ -11,11 +11,46 @@ from groups.models import Group
 from sticknet.permissions import LimitedAccessPermission
 from users.serializers import UserSerializer
 from stick_protocol.models import DecryptionSenderKey, PendingKey
-from django.utils.timesince import timesince
 from vault.models import File, VaultNote
 from firebase_admin import auth
+from keys.protocol import stick_protocol, audit_log, bundle_targets_denied, stick_id_request_denied
+from keys.throttles import BundleThrottle
 
-stick_protocol = StickProtocol(User, Device, Group, 300)
+
+def parse_bool(value, default=True):
+    """Query-string booleans arrive as strings; absent means `default`."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ('1', 'true', 'yes')
+
+
+def find_user_for_login(data):
+    if data.get('ethereum_address') is not None:
+        auth_id = data['ethereum_address']
+        return auth_id, User.objects.get(ethereum_address=auth_id)
+    if data.get('phone') is not None:
+        auth_id = data['phone']
+        return auth_id, User.objects.get(phone=auth_id)
+    auth_id = data['email'].lower()
+    return auth_id, User.objects.get(email=auth_id)
+
+
+def locked_user_if_session_alive(request):
+    """
+    Lock the caller's user row for the current transaction and confirm the request's token still exists.
+
+    ChangePassword deletes the other devices' tokens while holding the same lock. A key upload that authenticated
+    just before a password change therefore either runs first, in which case the password change sees the new keys
+    and refuses an incomplete set, or waits for it and is refused here. Without this, keys encrypted under the old
+    password could land after the change and make the next login fail. Returns None when the token is gone.
+    """
+    user = User.objects.select_for_update().get(pk=request.user.pk)
+    token = getattr(request, 'auth', None)
+    if token is None or not AuthToken.objects.filter(pk=token.pk).exists():
+        return None
+    return user
 
 class UploadPreKeyBundle(APIView):
     permission_classes = [LimitedAccessPermission]
@@ -49,24 +84,37 @@ class UploadPreKeys(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        stick_protocol.process_pre_keys(request.data, request.user)
+        with transaction.atomic():
+            user = locked_user_if_session_alive(request)
+            if user is None:
+                return Response(status=status.HTTP_401_UNAUTHORIZED)
+            stick_protocol.process_pre_keys(request.data, user)
         return Response(status=status.HTTP_200_OK)
 
 
 class FetchPreKeyBundle(APIView):
     """
-    The following get method is used to fetch the PreKeyBundle of user to create a pairwise signal session. The request must contain
-    a boolean `is_sticky` to know whether this bundle would be used to communicate a SenderKey or not. If it will be used to
-    communicate a SenderKey, then the PreKey must be marked as used, otherwise the PreKey is deleted from the server.
+    Fetch the PreKeyBundle of one user to create a pairwise session.
+
+    Query parameters: `id` (the target user), optional `is_sticky` / `isSticky` (accepted in both spellings; the
+    handlers send the camel-cased one, which the request wrapper does not convert), optional `stick_id` / `stickId`
+    naming the session the bundle is for. The sticky flag no longer decides whether the target's PreKey is kept:
+    every PreKey handed out is marked used, retention is the server's decision (server library 1.3.0).
+
+    Authorisation (audit S1): the caller must be allowed to start a session with the target, see
+    `StickProtocol.is_authorized_for`. Until ENFORCE_BUNDLE_AUTH is on the check only logs. Metering (S4) through
+    `BundleThrottle`, likewise shadow-first.
     """
     permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [BundleThrottle]
+    throttle_scope = 'bundle'
 
     def get(self, request):
         user_id = request.GET.get("id")
-        if request.GET.get('is_sticky') == None or json.loads(request.GET.get('is_sticky')):
-            is_sticky = True
-        else:
-            is_sticky = False
+        is_sticky = parse_bool(request.GET.get('is_sticky', request.GET.get('isSticky')))
+        stick_id = request.GET.get('stick_id', request.GET.get('stickId'))
+        if bundle_targets_denied(request, [user_id], stick_id) and settings.ENFORCE_BUNDLE_AUTH:
+            return Response(status=status.HTTP_403_FORBIDDEN)
         data = {'user_id': user_id, 'is_sticky': is_sticky}
         PKB = stick_protocol.get_pre_key_bundle(data)
         return Response(PKB)
@@ -78,14 +126,34 @@ class FetchPreKeyBundles(APIView):
     communicate their SenderKey to multiple members of a party at once.
     """
     permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [BundleThrottle]
+    throttle_scope = 'bundle'
 
     def post(self, request):
         # You can either provide in the request a list of `users_id` or just a `group_id`.
+        stick_id = request.data.get('stick_id')
         if "users_id" in request.data:
-            users_id = request.data["users_id"]
+            # One PreKey is consumed per list entry while the response is keyed by user, so a repeated id would
+            # drain that user's pool in a single, singly-throttled request.
+            users_id = list(dict.fromkeys(str(u) for u in request.data["users_id"]))
         else:
-            users_id = Group.objects.get(id=request.data["group_id"]).get_all_users_ids()
-        response = stick_protocol.get_pre_key_bundles(request.user, users_id) # TODO: method can be refactored to be reusable
+            group_id = request.data["group_id"]
+            member = (request.user.groups.filter(id=group_id).exists()
+                      or request.user.invited_groups.filter(id=group_id).exists())
+            if not member:
+                audit_log.warning('bundle auth %s user=%s group=%r path=%r',
+                                  'denied' if settings.ENFORCE_BUNDLE_AUTH else 'would deny',
+                                  request.user.id, group_id, request.path)
+                if settings.ENFORCE_BUNDLE_AUTH:
+                    return Response(status=status.HTTP_403_FORBIDDEN)
+            users_id = Group.objects.get(id=group_id).get_all_users_ids()
+        denied = bundle_targets_denied(request, users_id, stick_id)
+        if denied and settings.ENFORCE_BUNDLE_AUTH:
+            # Serve the allowed targets; the handlers already cope with ids the server drops from the list.
+            users_id = [user_id for user_id in users_id if str(user_id) not in denied]
+            if not users_id:
+                return Response(status=status.HTTP_403_FORBIDDEN)
+        response = stick_protocol.get_pre_key_bundles(request.user, users_id)
         return Response(response)
 
 
@@ -139,7 +207,10 @@ class FetchUploadedSenderKeys(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        response = stick_protocol.get_stick_id(request.data, request.user) # TODO: still more cases to test
+        # Audit S3: the caller must belong to every group and be allowed to reach every connection they name.
+        if stick_id_request_denied(request) and settings.ENFORCE_BUNDLE_AUTH:
+            return Response(status=status.HTTP_403_FORBIDDEN)
+        response = stick_protocol.get_stick_id(request.data, request.user)
         return Response(response)
 
 
@@ -194,7 +265,11 @@ class UpdateActiveSPK(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        stick_protocol.update_active_spk(request.data, request.user)
+        with transaction.atomic():
+            user = locked_user_if_session_alive(request)
+            if user is None:
+                return Response(status=status.HTTP_401_UNAUTHORIZED)
+            stick_protocol.update_active_spk(request.data, user)
         return Response(status=status.HTTP_200_OK)
 
 
@@ -202,7 +277,11 @@ class UpdateActiveIK(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        stick_protocol.update_active_ik(request.data, request.user)
+        with transaction.atomic():
+            user = locked_user_if_session_alive(request)
+            if user is None:
+                return Response(status=status.HTTP_401_UNAUTHORIZED)
+            stick_protocol.update_active_ik(request.data, user)
         return Response(status=status.HTTP_200_OK)
 
 
@@ -222,28 +301,18 @@ class Login(generics.GenericAPIView):
     permission_classes = [LimitedAccessPermission]
 
     def post(self, request):
-        blocked = False
-        if 'ethereum_address' in request.data and request.data['ethereum_address'] != None:
-            auth_id = request.data['ethereum_address']
-            user = User.objects.get(ethereum_address=auth_id)
-        elif 'phone' in request.data and request.data['phone'] != None:
-            auth_id = request.data['phone']
-            user = User.objects.get(phone=auth_id)
-        else:
-            auth_id = request.data['email'].lower()
-            user = User.objects.get(email=auth_id)
-        if user.password_block_time:
-            age = timesince(user.password_block_time)
-            l = age.split('\xa0')
-            if (l[1] == 'minute' or l[1] == 'minutes') and int(l[0]) < 10:
-                blocked = True
-                return Response({"correct": False, "blocked": blocked, "block_time": 10 - int(l[0])})
-        response = stick_protocol.verify_password_and_get_keys(request.data, user)
-        if response['verify']:
-            user.password_trials = 0
-            user.password_block_time = None
+        auth_id, user = find_user_for_login(request.data)
+
+        def verify(locked_user):
+            result = stick_protocol.verify_password_and_get_keys(request.data, locked_user)
+            return result if result['verify'] else None
+
+        outcome, block_time, response = user.password_attempt(verify)
+        if outcome == 'blocked':
+            return Response({"correct": False, "blocked": True, "block_time": block_time})
+        if outcome == 'ok':
             user.is_active = True
-            user.save()
+            user.save(update_fields=['is_active'])
             DSKs = []
             DSKs_ids = []
             for group in user.groups.all():
@@ -282,36 +351,20 @@ class Login(generics.GenericAPIView):
                 "devices_count": devices_count,
                 "chat_backup_timestamp": 0
             })
-        user.password_trials += 1
-        if user.password_trials == 15:
-            blocked = True
-            user.password_block_time = datetime.datetime.now()
-        user.save()
-        return Response({"correct": False, "blocked": blocked, 'block_time': 10})
+        return Response({"correct": False, "blocked": block_time > 0, 'block_time': settings.PASSWORD_BLOCK_MINUTES})
 
 
 class WebLogin(generics.GenericAPIView):
     permission_classes = [LimitedAccessPermission]
 
     def post(self, request):
-        blocked = False
-        if 'ethereum_address' in request.data and request.data['ethereum_address'] != None:
-            auth_id = request.data['ethereum_address']
-            user = User.objects.get(ethereum_address=auth_id)
-        else:
-            auth_id = request.data['email'].lower()
-            user = User.objects.get(email=auth_id)
-        if user.password_block_time:
-            age = timesince(user.password_block_time)
-            l = age.split('\xa0')
-            if (l[1] == 'minute' or l[1] == 'minutes') and int(l[0]) < 10:
-                blocked = True
-                return Response({"correct": False, "blocked": blocked, "block_time": 10 - int(l[0])})
-        if user.check_password(request.data['password_hash']):
-            user.password_trials = 0
-            user.password_block_time = None
+        auth_id, user = find_user_for_login(request.data)
+        outcome, block_time, _ = user.password_attempt(lambda u: u.check_password(request.data['password_hash']))
+        if outcome == 'blocked':
+            return Response({"correct": False, "blocked": True, "block_time": block_time})
+        if outcome == 'ok':
             user.is_active = True
-            user.save()
+            user.save(update_fields=['is_active'])
             LimitedAccessToken.objects.get(auth_id=auth_id).delete()
             auth_token = AuthToken.objects.create(user)
             return Response({
@@ -320,12 +373,7 @@ class WebLogin(generics.GenericAPIView):
                 "correct": True,
                 "web_key": user.web_key
             })
-        user.password_trials += 1
-        if user.password_trials == 15:
-            blocked = True
-            user.password_block_time = datetime.datetime.now()
-        user.save()
-        return Response({"correct": False, "blocked": blocked, 'block_time': 10})
+        return Response({"correct": False, "blocked": block_time > 0, 'block_time': settings.PASSWORD_BLOCK_MINUTES})
 
 
 
@@ -345,30 +393,55 @@ class FetchOneTimeId(APIView):
 
 
 class ChangePassword(APIView):
+    """
+    Change the account password: the keys re-encrypted under the new password, the re-encrypted Vault ciphers and
+    the new password hash arrive together.
+
+    Order matters. The library checks the current password and the completeness of the key set first and writes
+    nothing on failure; only then are the Vault ciphers written and the other devices logged out, all in one
+    transaction. The former order wrote the Vault ciphers before the password was checked, and accepted a key set
+    that left keys under the old password, which made the next login fail for every device.
+
+    Failure keeps the 200 / `success: false` shape the current app renders, with a `reason` the new app can show:
+    `blocked`, `wrong_password` or `incomplete`.
+    """
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        vault_cipher = request.data['vault_cipher']
-        for entry in vault_cipher['files_cipher']:
-            file = File.objects.get(id=entry['id'], user=request.user)
-            file.cipher = entry['cipher']
-            if 'preview_cipher' in entry:
-                file.preview_cipher = entry['preview_cipher']
-            file.save()
-        for entry in vault_cipher['notes_cipher']:
-            note = VaultNote.objects.get(id=entry['id'], user=request.user)
-            note.cipher = entry['cipher']
-            note.save()
-        if 'profile_picture_cipher' in vault_cipher['profile']:
-            request.user.profile_picture.self_cipher = vault_cipher['profile']['profile_picture_cipher']
-            request.user.profile_picture.save()
-        response = stick_protocol.process_reencrypted_keys(request.data['keys'], request.user)
-        tokens = AuthToken.objects.filter(user=request.user)
-        device = Device.objects.get(device_id=request.data['device_id'], user=request.user)
-        for token in tokens:
-            if token.token_key != device.auth_token.token_key:
-                token.delete()
-        return Response({'success': response['success']})
+        with transaction.atomic():
+            # The row lock serialises this with the key uploads (see locked_user_if_session_alive) and with the
+            # other password checks of the account.
+            user = User.objects.select_for_update().get(pk=request.user.pk)
+            remaining = user.password_block_remaining()
+            if remaining:
+                return Response({'success': False, 'reason': 'blocked', 'block_time': remaining})
+            result = stick_protocol.process_reencrypted_keys(request.data['keys'], user)
+            if not result['success']:
+                reason = result.get('reason')
+                if reason == 'wrong_password':
+                    user.record_password_failure()
+                audit_log.warning('change-password refused user=%s reason=%s', user.id, reason)
+                return Response({'success': False, 'reason': reason})
+            vault_cipher = request.data['vault_cipher']
+            for entry in vault_cipher['files_cipher']:
+                file = File.objects.get(id=entry['id'], user=user)
+                file.cipher = entry['cipher']
+                if 'preview_cipher' in entry:
+                    file.preview_cipher = entry['preview_cipher']
+                file.save()
+            for entry in vault_cipher['notes_cipher']:
+                note = VaultNote.objects.get(id=entry['id'], user=user)
+                note.cipher = entry['cipher']
+                note.save()
+            if 'profile_picture_cipher' in vault_cipher['profile']:
+                user.profile_picture.self_cipher = vault_cipher['profile']['profile_picture_cipher']
+                user.profile_picture.save()
+            device = Device.objects.get(device_id=request.data['device_id'], user=user)
+            for token in AuthToken.objects.filter(user=user):
+                if token.token_key != device.auth_token.token_key:
+                    token.delete()
+            user.record_password_success()
+        return Response({'success': True})
 
 
 class FetchPendingKeys(APIView):

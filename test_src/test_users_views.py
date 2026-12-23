@@ -1,6 +1,7 @@
 from firebase_admin import auth
 from unittest.mock import MagicMock
-from knox.crypto import create_token_string, hash_token, create_salt_string
+import secrets
+from knox.crypto import create_token_string, hash_token
 from knox.models import AuthToken
 from users.models import User, AppSettings, LimitedAccessToken, Preferences, Device, EmailVerification
 from photos.models import Image
@@ -80,8 +81,8 @@ class TestRegister(APITestCase):
 
     def test_register_0(self):
         token = create_token_string()
-        salt = create_salt_string()
-        hash = hash_token(token, salt)
+        salt = secrets.token_hex(8)
+        hash = hash_token(token)
         LimitedAccessToken.objects.create(hash=hash, salt=salt, auth_id='test@test.com')
         body = {'username': 'alice123', 'email': 'test@test.com', 'name': 'alice', 'platform': 'ios'}
         self.client.credentials(HTTP_AUTHORIZATION=token)
@@ -90,8 +91,8 @@ class TestRegister(APITestCase):
 
     def test_register_1(self):
         token = create_token_string()
-        salt = create_salt_string()
-        hash = hash_token(token, salt)
+        salt = secrets.token_hex(8)
+        hash = hash_token(token)
         LimitedAccessToken.objects.create(hash=hash, salt=salt, auth_id='test@test.com')
         body =  {'username': 'bob123', 'email': 'test@test.com', 'name': 'Bob', 'platform': 'ios'}
         self.client.credentials(HTTP_AUTHORIZATION=token)
@@ -182,8 +183,8 @@ class TestBlock(APITestCase):
         response = self.client.post('/api/block/', {'id': connection.id})
         updated_user = User.objects.get(id=self.user.id)
         self.assertEqual(response.status_code, 200)
-        self.assertQuerysetEqual(updated_user.connections.all(), [])
-        self.assertQuerysetEqual(updated_user.blocked.all(), map(repr, [connection]))
+        self.assertQuerySetEqual(updated_user.connections.all(), [])
+        self.assertEqual(list(updated_user.blocked.values_list('username', flat=True)), ['bob123'])
 
         # test FetchBlockedAccounts
         response = self.client.get('/api/fetch-blocked/', format='json')
@@ -193,7 +194,7 @@ class TestBlock(APITestCase):
         response = self.client.post('/api/unblock/', {'id': connection.id})
         updated_user = User.objects.get(id=self.user.id)
         self.assertEqual(response.status_code, 200)
-        self.assertQuerysetEqual(updated_user.blocked.all(), [])
+        self.assertQuerySetEqual(updated_user.blocked.all(), [])
 
 
 class TestFetchSingleUser(APITestCase):
@@ -215,8 +216,8 @@ class TestFetchDevices(APITestCase):
         set_up_user(self)
         Device.objects.create(device_id='device_id', user=self.user, name='test')
         token = create_token_string()
-        salt = create_salt_string()
-        hash = hash_token(token, salt)
+        salt = secrets.token_hex(8)
+        hash = hash_token(token)
         LimitedAccessToken.objects.create(hash=hash, salt=salt, auth_id=self.user.phone)
         self.client.credentials(HTTP_AUTHORIZATION=token)
 
@@ -323,7 +324,7 @@ class TestDeactivateAccount(APITestCase):
         updated_user = User.objects.get(id=self.user.id)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(updated_user.is_active, False)
-        self.assertQuerysetEqual(updated_user.auth_token_set.all(), [])
+        self.assertQuerySetEqual(updated_user.auth_token_set.all(), [])
 
 
 class TestDeleteAccount(APITestCase):
@@ -352,8 +353,8 @@ class TestRecreateUser(APITestCase):
         set_up_user(self)
         Preferences.objects.create(user=self.user)
         token = create_token_string()
-        salt = create_salt_string()
-        hash = hash_token(token, salt)
+        salt = secrets.token_hex(8)
+        hash = hash_token(token)
         LimitedAccessToken.objects.create(hash=hash, salt=salt, auth_id=self.user.phone)
         self.client.credentials(HTTP_AUTHORIZATION=token)
 

@@ -1,6 +1,8 @@
 import uuid
 
-from django.db import models
+from django.conf import settings
+from django.db import models, transaction
+from django.utils import timezone
 from django.contrib.auth.models import AbstractUser
 from django.utils.translation import gettext_lazy as _
 from django.contrib.postgres.fields import ArrayField
@@ -182,6 +184,65 @@ class User(AbstractUser):
         for file in self.chat_audios.all():
             file.delete()
         super(User, self).delete(using, keep_parents)
+
+    # ---- password attempt limiting -------------------------------------------------------------------------------
+    def password_block_remaining(self):
+        """
+        Minutes left on a password lockout, 0 when the account is not locked. An expired lockout is cleared here, so
+        the failure counter re-arms for the next window instead of staying stuck above the threshold.
+        """
+        if not self.password_block_time:
+            return 0
+        elapsed_minutes = int((timezone.now() - self.password_block_time).total_seconds() // 60)
+        remaining = settings.PASSWORD_BLOCK_MINUTES - elapsed_minutes
+        if remaining > 0:
+            return remaining
+        self.password_trials = 0
+        self.password_block_time = None
+        self.save(update_fields=['password_trials', 'password_block_time'])
+        return 0
+
+    def record_password_failure(self):
+        """Counts a failed password check; returns True when this failure locks the account."""
+        self.password_trials += 1
+        blocked = self.password_trials >= settings.PASSWORD_MAX_ATTEMPTS
+        if blocked:
+            self.password_block_time = timezone.now()
+        self.save(update_fields=['password_trials', 'password_block_time'])
+        return blocked
+
+    def record_password_success(self):
+        self.password_trials = 0
+        self.password_block_time = None
+        self.save(update_fields=['password_trials', 'password_block_time'])
+
+    def password_attempt(self, verify):
+        """
+        Runs one password check under a row lock on this user, so concurrent attempts cannot lose counter updates
+        or slip past the lockout: the block check, the verification and the counter update happen in one
+        transaction against a freshly locked row.
+
+        `verify(locked_user)` returns a truthy result on success (it may be the data the endpoint goes on to use).
+        Returns `(outcome, block_time, result)` with outcome `blocked`, `ok` or `failed`; `block_time` is the
+        minutes left while blocked, the full block length when this failure locks the account, else 0. This
+        instance's counter fields are refreshed from the locked row.
+        """
+        with transaction.atomic():
+            locked = type(self).objects.select_for_update().get(pk=self.pk)
+            remaining = locked.password_block_remaining()
+            if remaining:
+                outcome = ('blocked', remaining, None)
+            else:
+                result = verify(locked)
+                if result:
+                    locked.record_password_success()
+                    outcome = ('ok', 0, result)
+                else:
+                    blocked = locked.record_password_failure()
+                    outcome = ('failed', settings.PASSWORD_BLOCK_MINUTES if blocked else 0, None)
+        self.password_trials = locked.password_trials
+        self.password_block_time = locked.password_block_time
+        return outcome
 
     def get_groups(self):
         return self.groups.all()

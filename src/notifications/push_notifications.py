@@ -9,9 +9,9 @@ from groups.models import Group
 from sticknet.permissions import ServerAdminPermission
 from users.models import User
 from .models import PNToken
-from stick_protocol.models import EncryptionSenderKey
 
 from firebase_admin import messaging
+from keys.protocol import update_chain_step
 
 # multicastChannels = ['message_channel', 'post_channel', 'album_channel'], and sometimes group_channel
 
@@ -24,11 +24,7 @@ class PushNotification(APIView):
         # UPDATE CHAIN STEP
         if 'chain_step' in request.data:
             stick_id = data['stick_id']
-            party_id = stick_id[:36]
-            chain_id = stick_id[36:]
-            key = EncryptionSenderKey.objects.get(party_id=party_id, chain_id=chain_id, user=request.user)
-            key.step = request.data['chain_step']
-            key.save()
+            update_chain_step(request, stick_id)
 
         android_config = messaging.AndroidConfig(priority='high')
         aps = messaging.Aps(content_available=True, sound='default', mutable_content=True)
@@ -69,11 +65,7 @@ class PushNotificationMulticast(APIView):
         # UPDATE CHAIN STEP
         if 'chain_step' in request.data:
             stick_id = data['stick_id']
-            party_id = stick_id[:36]
-            chain_id = stick_id[36:]
-            key = EncryptionSenderKey.objects.get(party_id=party_id, chain_id=chain_id, user=request.user)
-            key.step = request.data['chain_step']
-            key.save()
+            update_chain_step(request, stick_id)
 
         android_config = messaging.AndroidConfig(priority='high')
         aps = messaging.Aps(content_available=True, sound='default', mutable_content=True)

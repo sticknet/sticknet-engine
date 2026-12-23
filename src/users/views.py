@@ -6,6 +6,7 @@ from django.template.loader import render_to_string
 from django.utils.html import strip_tags
 from django.core.mail import EmailMultiAlternatives
 
+from django.conf import settings
 from rest_framework import generics, viewsets, status, mixins
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -22,7 +23,7 @@ from .models import ProfilePicture, User, ProfileCover, LimitedAccessToken, Devi
     EmailVerification
 from photos.models import Image
 from vault.models import File
-from stick_protocol.models import PreKey, EncryptionSenderKey
+from stick_protocol.models import PreKey
 from photos.pagination import DynamicPagination
 from groups.models import Cipher
 from notifications.models import ConnectionRequest
@@ -31,6 +32,7 @@ from sticknet.permissions import LimitedAccessPermission
 from django.core.cache import cache
 from groups.serializers import CipherSerializer
 from users.models import COLOR_CHOICES
+from keys.protocol import update_chain_step
 
 class CheckUsername(APIView):
 
@@ -393,11 +395,7 @@ class UploadCategories(APIView):
             request.user.categories = categories
             request.user.save()
         # UPDATE CHAIN STEP
-        party_id = stick_id[:36]
-        chain_id = stick_id[36:]
-        key = EncryptionSenderKey.objects.get(party_id=party_id, chain_id=chain_id, user=request.user)
-        key.step = request.data['chain_step']
-        key.save()
+        update_chain_step(request, stick_id)
         return Response(status=status.HTTP_200_OK)
 
 
@@ -415,11 +413,7 @@ class BackupChats(APIView):
         request.user.chat_backup = chat_backup
         request.user.save()
         # UPDATE CHAIN STEP
-        party_id = stick_id[:36]
-        chain_id = stick_id[36:]
-        key = EncryptionSenderKey.objects.get(party_id=party_id, chain_id=chain_id, user=request.user)
-        key.step = request.data['chain_step']
-        key.save()
+        update_chain_step(request, stick_id)
         return Response(status=status.HTTP_200_OK)
 
 
@@ -550,13 +544,20 @@ class CreateDevUsersBulk(APIView):
 
 
 class VerifyPassword(APIView):
+    """
+    Checks the account password before a sensitive action (password change, Vault access). Shares the attempt
+    limit of Login and WebLogin: after PASSWORD_MAX_ATTEMPTS failures the check is refused for
+    PASSWORD_BLOCK_MINUTES. The response keeps `verified`; `blocked` and `block_time` are added while locked.
+    """
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        verified = False
-        if request.user.check_password(request.data['password']):
-            verified = True
-        return Response({'verified': verified})
+        outcome, block_time, _ = request.user.password_attempt(lambda u: u.check_password(request.data['password']))
+        if outcome == 'blocked':
+            return Response({'verified': False, 'blocked': True, 'block_time': block_time})
+        if outcome == 'ok':
+            return Response({'verified': True})
+        return Response({'verified': False, 'blocked': block_time > 0, 'block_time': block_time})
 
 
 class DeactivateAccount(APIView):
