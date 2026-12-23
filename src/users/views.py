@@ -552,16 +552,12 @@ class VerifyPassword(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        user = request.user
-        remaining = user.password_block_remaining()
-        if remaining:
-            return Response({'verified': False, 'blocked': True, 'block_time': remaining})
-        if user.check_password(request.data['password']):
-            user.record_password_success()
+        outcome, block_time, _ = request.user.password_attempt(lambda u: u.check_password(request.data['password']))
+        if outcome == 'blocked':
+            return Response({'verified': False, 'blocked': True, 'block_time': block_time})
+        if outcome == 'ok':
             return Response({'verified': True})
-        blocked = user.record_password_failure()
-        return Response({'verified': False, 'blocked': blocked,
-                         'block_time': settings.PASSWORD_BLOCK_MINUTES if blocked else 0})
+        return Response({'verified': False, 'blocked': block_time > 0, 'block_time': block_time})
 
 
 class DeactivateAccount(APIView):

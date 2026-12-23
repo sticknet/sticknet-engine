@@ -37,12 +37,20 @@ def find_user_for_login(data):
     return auth_id, User.objects.get(email=auth_id)
 
 
-def password_blocked_response(user):
-    """The response every password-checking endpoint returns while the account is locked, or None."""
-    remaining = user.password_block_remaining()
-    if remaining:
-        return Response({"correct": False, "blocked": True, "block_time": remaining})
-    return None
+def locked_user_if_session_alive(request):
+    """
+    Lock the caller's user row for the current transaction and confirm the request's token still exists.
+
+    ChangePassword deletes the other devices' tokens while holding the same lock. A key upload that authenticated
+    just before a password change therefore either runs first, in which case the password change sees the new keys
+    and refuses an incomplete set, or waits for it and is refused here. Without this, keys encrypted under the old
+    password could land after the change and make the next login fail. Returns None when the token is gone.
+    """
+    user = User.objects.select_for_update().get(pk=request.user.pk)
+    token = getattr(request, 'auth', None)
+    if token is None or not AuthToken.objects.filter(pk=token.pk).exists():
+        return None
+    return user
 
 class UploadPreKeyBundle(APIView):
     permission_classes = [LimitedAccessPermission]
@@ -76,7 +84,11 @@ class UploadPreKeys(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        stick_protocol.process_pre_keys(request.data, request.user)
+        with transaction.atomic():
+            user = locked_user_if_session_alive(request)
+            if user is None:
+                return Response(status=status.HTTP_401_UNAUTHORIZED)
+            stick_protocol.process_pre_keys(request.data, user)
         return Response(status=status.HTTP_200_OK)
 
 
@@ -121,13 +133,15 @@ class FetchPreKeyBundles(APIView):
         # You can either provide in the request a list of `users_id` or just a `group_id`.
         stick_id = request.data.get('stick_id')
         if "users_id" in request.data:
-            users_id = list(request.data["users_id"])
+            # One PreKey is consumed per list entry while the response is keyed by user, so a repeated id would
+            # drain that user's pool in a single, singly-throttled request.
+            users_id = list(dict.fromkeys(str(u) for u in request.data["users_id"]))
         else:
             group_id = request.data["group_id"]
             member = (request.user.groups.filter(id=group_id).exists()
                       or request.user.invited_groups.filter(id=group_id).exists())
             if not member:
-                audit_log.warning('bundle auth %s user=%s group=%s path=%s',
+                audit_log.warning('bundle auth %s user=%s group=%r path=%r',
                                   'denied' if settings.ENFORCE_BUNDLE_AUTH else 'would deny',
                                   request.user.id, group_id, request.path)
                 if settings.ENFORCE_BUNDLE_AUTH:
@@ -251,7 +265,11 @@ class UpdateActiveSPK(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        stick_protocol.update_active_spk(request.data, request.user)
+        with transaction.atomic():
+            user = locked_user_if_session_alive(request)
+            if user is None:
+                return Response(status=status.HTTP_401_UNAUTHORIZED)
+            stick_protocol.update_active_spk(request.data, user)
         return Response(status=status.HTTP_200_OK)
 
 
@@ -259,7 +277,11 @@ class UpdateActiveIK(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        stick_protocol.update_active_ik(request.data, request.user)
+        with transaction.atomic():
+            user = locked_user_if_session_alive(request)
+            if user is None:
+                return Response(status=status.HTTP_401_UNAUTHORIZED)
+            stick_protocol.update_active_ik(request.data, user)
         return Response(status=status.HTTP_200_OK)
 
 
@@ -280,12 +302,15 @@ class Login(generics.GenericAPIView):
 
     def post(self, request):
         auth_id, user = find_user_for_login(request.data)
-        blocked_response = password_blocked_response(user)
-        if blocked_response:
-            return blocked_response
-        response = stick_protocol.verify_password_and_get_keys(request.data, user)
-        if response['verify']:
-            user.record_password_success()
+
+        def verify(locked_user):
+            result = stick_protocol.verify_password_and_get_keys(request.data, locked_user)
+            return result if result['verify'] else None
+
+        outcome, block_time, response = user.password_attempt(verify)
+        if outcome == 'blocked':
+            return Response({"correct": False, "blocked": True, "block_time": block_time})
+        if outcome == 'ok':
             user.is_active = True
             user.save(update_fields=['is_active'])
             DSKs = []
@@ -326,8 +351,7 @@ class Login(generics.GenericAPIView):
                 "devices_count": devices_count,
                 "chat_backup_timestamp": 0
             })
-        blocked = user.record_password_failure()
-        return Response({"correct": False, "blocked": blocked, 'block_time': settings.PASSWORD_BLOCK_MINUTES})
+        return Response({"correct": False, "blocked": block_time > 0, 'block_time': settings.PASSWORD_BLOCK_MINUTES})
 
 
 class WebLogin(generics.GenericAPIView):
@@ -335,11 +359,10 @@ class WebLogin(generics.GenericAPIView):
 
     def post(self, request):
         auth_id, user = find_user_for_login(request.data)
-        blocked_response = password_blocked_response(user)
-        if blocked_response:
-            return blocked_response
-        if user.check_password(request.data['password_hash']):
-            user.record_password_success()
+        outcome, block_time, _ = user.password_attempt(lambda u: u.check_password(request.data['password_hash']))
+        if outcome == 'blocked':
+            return Response({"correct": False, "blocked": True, "block_time": block_time})
+        if outcome == 'ok':
             user.is_active = True
             user.save(update_fields=['is_active'])
             LimitedAccessToken.objects.get(auth_id=auth_id).delete()
@@ -350,8 +373,7 @@ class WebLogin(generics.GenericAPIView):
                 "correct": True,
                 "web_key": user.web_key
             })
-        blocked = user.record_password_failure()
-        return Response({"correct": False, "blocked": blocked, 'block_time': settings.PASSWORD_BLOCK_MINUTES})
+        return Response({"correct": False, "blocked": block_time > 0, 'block_time': settings.PASSWORD_BLOCK_MINUTES})
 
 
 
@@ -386,11 +408,13 @@ class ChangePassword(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        user = request.user
-        remaining = user.password_block_remaining()
-        if remaining:
-            return Response({'success': False, 'reason': 'blocked', 'block_time': remaining})
         with transaction.atomic():
+            # The row lock serialises this with the key uploads (see locked_user_if_session_alive) and with the
+            # other password checks of the account.
+            user = User.objects.select_for_update().get(pk=request.user.pk)
+            remaining = user.password_block_remaining()
+            if remaining:
+                return Response({'success': False, 'reason': 'blocked', 'block_time': remaining})
             result = stick_protocol.process_reencrypted_keys(request.data['keys'], user)
             if not result['success']:
                 reason = result.get('reason')
@@ -416,7 +440,7 @@ class ChangePassword(APIView):
             for token in AuthToken.objects.filter(user=user):
                 if token.token_key != device.auth_token.token_key:
                     token.delete()
-        user.record_password_success()
+            user.record_password_success()
         return Response({'success': True})
 
 

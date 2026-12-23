@@ -38,57 +38,77 @@ def update_chain_step(request, stick_id=None):
         return False
     advanced = stick_protocol.update_chain_step(request.user, stick_id, step)
     if not advanced:
-        audit_log.info('chain_step ignored user=%s stick_id=%s step=%r path=%s',
+        audit_log.info('chain_step ignored user=%s stick_id=%r step=%r path=%r',
                        request.user.id, stick_id, step, request.path)
     return advanced
 
 
-def authorization_context(user):
+class AuthorizationContext:
     """
-    Everything the per-target authorisation rule needs, fetched once per request: the ids of every user the caller
-    may start a session with, and the ids of users who blocked the caller. Mirrors `StickProtocol.is_authorized_for`
-    (connection either way, common group, pending group invitation either way) and adds the one relation the
-    protocol library does not model: a pending connection request either way. The app fetches the other user's
-    bundle right after sending a request and again while accepting one, before the connection row exists.
+    The authorisation rule for one request, evaluated for a set of targets with a bounded number of queries.
 
-    About seven queries however many targets a request names; the library helper costs that many per target.
-    """
-    my_group_ids = list(user.groups.values_list('id', flat=True))
-    my_invited_ids = list(user.invited_groups.values_list('id', flat=True))
-    allowed = set()
-    allowed.update(map(str, user.connections.values_list('id', flat=True)))
-    allowed.update(map(str, User.objects.filter(connections=user).values_list('id', flat=True)))
-    allowed.update(map(str, ConnectionRequest.objects.filter(from_user=user).values_list('to_user_id', flat=True)))
-    allowed.update(map(str, ConnectionRequest.objects.filter(to_user=user).values_list('from_user_id', flat=True)))
-    if my_group_ids:
-        allowed.update(map(str, User.objects.filter(groups__in=my_group_ids).values_list('id', flat=True)))
-        allowed.update(map(str, User.objects.filter(invited_groups__in=my_group_ids).values_list('id', flat=True)))
-    if my_invited_ids:
-        allowed.update(map(str, User.objects.filter(groups__in=my_invited_ids).values_list('id', flat=True)))
-    blocked_by = set(map(str, user.blocked_by.values_list('id', flat=True)))
-    return allowed, blocked_by
+    Mirrors `StickProtocol.is_authorized_for` (self; connection either way; common group; pending group invitation
+    either way; both participants of the session named by `stick_id`; never when blocked by the target) and adds the
+    one relation the protocol library does not model: a pending connection request either way, because the app
+    fetches the other user's bundle right after sending a request and again while accepting one, before the
+    connection row exists.
 
+    Every relation query is filtered to the requested targets, so work scales with the targets, not with the
+    caller's group graph. The caller's own session check runs at most once; the session check of a target that no
+    other relation allows is the library's, one target at a time, which is the rare Party-only case.
+    """
 
-def is_authorized_for(user, member_id, stick_id=None, context=None):
-    """
-    Whether `user` may fetch key material of `member_id`: self, any relation in `authorization_context`, or, when a
-    `stick_id` is given, both being participants of that session (the library's session rule, which covers members
-    joined only through a Party). A user blocked by the target is never authorised. Unknown ids are refused.
-    """
-    member_id = str(member_id)
-    if member_id == str(user.id):
-        return True
-    allowed, blocked_by = context if context is not None else authorization_context(user)
-    if member_id in blocked_by:
+    def __init__(self, user, target_ids, stick_id=None):
+        self.user = user
+        self.stick_id = stick_id if isinstance(stick_id, str) and stick_id else None
+        self.targets = {str(t) for t in target_ids} - {str(user.id)}
+        self.allowed = set()
+        self.blocked_by = set()
+        self._caller_in_session = None
+        self._members = None
+        if not self.targets:
+            return
+        targets = self.targets
+        ids = lambda qs, field='id': map(str, qs.values_list(field, flat=True))
+        self.allowed.update(ids(user.connections.filter(id__in=targets)))
+        self.allowed.update(ids(User.objects.filter(id__in=targets, connections=user)))
+        self.allowed.update(ids(ConnectionRequest.objects.filter(from_user=user, to_user_id__in=targets), 'to_user_id'))
+        self.allowed.update(ids(ConnectionRequest.objects.filter(to_user=user, from_user_id__in=targets), 'from_user_id'))
+        my_groups = user.groups.values_list('id', flat=True)
+        my_invited = user.invited_groups.values_list('id', flat=True)
+        self.allowed.update(ids(User.objects.filter(id__in=targets, groups__in=my_groups).distinct()))
+        self.allowed.update(ids(User.objects.filter(id__in=targets, invited_groups__in=my_groups).distinct()))
+        self.allowed.update(ids(User.objects.filter(id__in=targets, groups__in=my_invited).distinct()))
+        self.blocked_by.update(ids(user.blocked_by.filter(id__in=targets)))
+
+    def caller_in_session(self):
+        if self._caller_in_session is None:
+            self._caller_in_session = stick_protocol.check_stick_id_authorization(self.user, self.stick_id)[0]
+        return self._caller_in_session
+
+    def member(self, member_id):
+        if self._members is None:
+            undecided = self.targets - self.allowed - self.blocked_by
+            self._members = User.objects.in_bulk(undecided) if undecided else {}
+        return self._members.get(member_id)
+
+    def authorized(self, member_id):
+        member_id = str(member_id)
+        if member_id == str(self.user.id):
+            return True
+        if member_id in self.blocked_by:
+            return False
+        if member_id in self.allowed:
+            return True
+        if self.stick_id and self.caller_in_session():
+            member = self.member(member_id)
+            return member is not None and stick_protocol.check_stick_id_authorization(member, self.stick_id)[0]
         return False
-    if member_id in allowed:
-        return True
-    if isinstance(stick_id, str) and stick_id and User.objects.filter(id=member_id).exists():
-        member = User.objects.get(id=member_id)
-        caller_in_session, _ = stick_protocol.check_stick_id_authorization(user, stick_id)
-        member_in_session, _ = stick_protocol.check_stick_id_authorization(member, stick_id)
-        return caller_in_session and member_in_session
-    return False
+
+
+def is_authorized_for(user, member_id, stick_id=None):
+    """Single-target form of `AuthorizationContext`; the engine's authorisation rule for key material."""
+    return AuthorizationContext(user, [member_id], stick_id).authorized(member_id)
 
 
 def bundle_targets_denied(request, target_ids, stick_id=None):
@@ -98,10 +118,10 @@ def bundle_targets_denied(request, target_ids, stick_id=None):
     Logs every denial. Whether a denial is acted on is the view's decision, driven by settings.ENFORCE_BUNDLE_AUTH:
     off (shadow mode) serves the request unchanged, on refuses the denied targets.
     """
-    context = authorization_context(request.user)
-    denied = [str(t) for t in target_ids if not is_authorized_for(request.user, t, stick_id, context)]
+    context = AuthorizationContext(request.user, target_ids, stick_id)
+    denied = [str(t) for t in target_ids if not context.authorized(t)]
     if denied:
-        audit_log.warning('bundle auth %s user=%s targets=%s stick_id=%s path=%s',
+        audit_log.warning('bundle auth %s user=%s targets=%r stick_id=%r path=%r',
                           'denied' if settings.ENFORCE_BUNDLE_AUTH else 'would deny',
                           request.user.id, denied, stick_id, request.path)
     return denied
@@ -124,15 +144,15 @@ def stick_id_request_denied(request):
             failed.append('group:%s' % group_id)
     connections_ids = [c for c in (data.get('connections_ids') or []) if str(c) != str(user.id)]
     if connections_ids:
-        context = authorization_context(user)
+        context = AuthorizationContext(user, connections_ids)
         for connection_id in connections_ids:
-            if not is_authorized_for(user, connection_id, None, context):
+            if not context.authorized(connection_id):
                 failed.append('connection:%s' % connection_id)
     party_id = data.get('party_id')
     if party_id and not stick_protocol.check_stick_id_authorization(user, str(party_id))[0]:
         failed.append('party:%s' % party_id)
     if failed:
-        audit_log.warning('stick_id auth %s user=%s failed=%s path=%s',
+        audit_log.warning('stick_id auth %s user=%s failed=%r path=%r',
                           'denied' if settings.ENFORCE_BUNDLE_AUTH else 'would deny',
                           user.id, failed, request.path)
     return failed

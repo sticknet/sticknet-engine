@@ -1,7 +1,7 @@
 import uuid
 
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 from django.contrib.auth.models import AbstractUser
 from django.utils.translation import gettext_lazy as _
@@ -215,6 +215,34 @@ class User(AbstractUser):
         self.password_trials = 0
         self.password_block_time = None
         self.save(update_fields=['password_trials', 'password_block_time'])
+
+    def password_attempt(self, verify):
+        """
+        Runs one password check under a row lock on this user, so concurrent attempts cannot lose counter updates
+        or slip past the lockout: the block check, the verification and the counter update happen in one
+        transaction against a freshly locked row.
+
+        `verify(locked_user)` returns a truthy result on success (it may be the data the endpoint goes on to use).
+        Returns `(outcome, block_time, result)` with outcome `blocked`, `ok` or `failed`; `block_time` is the
+        minutes left while blocked, the full block length when this failure locks the account, else 0. This
+        instance's counter fields are refreshed from the locked row.
+        """
+        with transaction.atomic():
+            locked = type(self).objects.select_for_update().get(pk=self.pk)
+            remaining = locked.password_block_remaining()
+            if remaining:
+                outcome = ('blocked', remaining, None)
+            else:
+                result = verify(locked)
+                if result:
+                    locked.record_password_success()
+                    outcome = ('ok', 0, result)
+                else:
+                    blocked = locked.record_password_failure()
+                    outcome = ('failed', settings.PASSWORD_BLOCK_MINUTES if blocked else 0, None)
+        self.password_trials = locked.password_trials
+        self.password_block_time = locked.password_block_time
+        return outcome
 
     def get_groups(self):
         return self.groups.all()

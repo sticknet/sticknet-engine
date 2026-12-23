@@ -12,9 +12,10 @@ from django.test import override_settings
 from django.utils import timezone
 from knox.crypto import create_token_string, hash_token
 from knox.models import AuthToken
-from rest_framework.test import APITestCase
+from rest_framework.test import APITestCase, APIRequestFactory, force_authenticate
 
 from groups.models import Group
+from keys.views import UploadPreKeys
 from keys.protocol import stick_protocol, is_authorized_for
 from keys.throttles import BundleThrottle
 from notifications.models import ConnectionRequest
@@ -143,6 +144,12 @@ class TestBundleFetches(APITestCase):
         self.me.groups.add(group)
         self.assertEqual(self.client.post('/api/fetch-pkbs/', {'group_id': 'g1'}).status_code, 200)
 
+    def test_repeated_target_consumes_one_prekey(self):
+        response = self.client.post('/api/fetch-pkbs/', {'users_id': ['friend', 'friend', 'friend']})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['users_id'], ['friend'])
+        self.assertEqual(PreKey.objects.filter(user=self.friend, used=True).count(), 1)
+
     def test_bundles_shadow_mode_serves_everything(self):
         with self.assertLogs('sticknet.audit', level='WARNING'):
             response = self.client.post('/api/fetch-pkbs/', {'users_id': ['friend', 'stranger']})
@@ -227,6 +234,21 @@ class TestAuthorizationRule(APITestCase):
         per_target = (len(large) - len(small)) / 28
         self.assertLessEqual(per_target, 6, (len(small), len(large)))
 
+    def test_query_count_party_only_targets(self):
+        owner = make_user('owner2')
+        members = [make_user('p%d' % i) for i in range(20)]
+        owner.connections.add(self.me, *members)
+        stick_id = str(Party.objects.create(user=owner).id) + '0'
+        login_as(self, self.me)
+        with CaptureQueriesContext(connection) as small:
+            self.client.post('/api/fetch-pkbs/', {'users_id': ['p0', 'p1'], 'stick_id': stick_id})
+        with CaptureQueriesContext(connection) as large:
+            self.client.post('/api/fetch-pkbs/', {'users_id': ['p%d' % i for i in range(20)], 'stick_id': stick_id})
+        # Per target: about five queries of the library's bundle assembly (as on the related-targets path) plus the
+        # library's per-member session check. A bulk session-participant lookup belongs in the library (1.3.1).
+        per_target = (len(large) - len(small)) / 18
+        self.assertLessEqual(per_target, 10, (len(small), len(large)))
+
     @override_settings(ENFORCE_BUNDLE_AUTH=True)
     def test_connection_request_flow_is_allowed_end_to_end(self):
         login_as(self, self.me)
@@ -244,6 +266,19 @@ class TestAuthorizationRule(APITestCase):
         self.assertEqual(self.client.get('/api/fetch-pkb/?id=me').status_code, 200)
         ConnectionRequest.objects.filter(from_user=self.others['requester'], to_user=self.me).delete()
         self.assertEqual(self.client.get('/api/fetch-pkb/?id=me').status_code, 403)
+
+
+class TestKeyUploadAfterPasswordChange(APITestCase):
+    def test_upload_with_a_deleted_token_is_refused(self):
+        user = make_user('me')
+        token = AuthToken.objects.create(user)[0]
+        factory = APIRequestFactory()
+        request = factory.post('/api/upload-pre-keys/', {'pre_keys': [], 'next_pre_key_id': 3}, format='json')
+        force_authenticate(request, user=user, token=token)
+        AuthToken.objects.filter(pk=token.pk).delete()              # the password change on another device ran
+        response = UploadPreKeys.as_view()(request)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(PreKey.objects.filter(user=user).count(), 2)
 
 
 class TestPasswordLockouts(APITestCase):
