@@ -6,6 +6,8 @@ import datetime
 import secrets
 
 from django.core.cache import cache
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.test import override_settings
 from django.utils import timezone
 from knox.crypto import create_token_string, hash_token
@@ -13,7 +15,9 @@ from knox.models import AuthToken
 from rest_framework.test import APITestCase
 
 from groups.models import Group
+from keys.protocol import stick_protocol, is_authorized_for
 from keys.throttles import BundleThrottle
+from notifications.models import ConnectionRequest
 from stick_protocol.models import EncryptionSenderKey, IdentityKey, SignedPreKey, PreKey, Party
 from users.models import User, Device, LimitedAccessToken
 from vault.models import VaultNote
@@ -170,6 +174,76 @@ class TestBundleFetches(APITestCase):
         finally:
             BundleThrottle.THROTTLE_RATES = original
             cache.clear()
+
+
+class TestAuthorizationRule(APITestCase):
+    """The engine rule must agree with the library rule wherever the library has an opinion, and add only the
+    pending connection request on top."""
+
+    def setUp(self):
+        self.me = make_user('me')
+        self.others = {name: make_user(name) for name in
+                       ('stranger', 'conn_out', 'conn_in', 'groupmate', 'invitee', 'inviter', 'blocker', 'requested',
+                        'requester', 'party_only')}
+        o = self.others
+        self.me.connections.add(o['conn_out'])
+        o['conn_in'].connections.add(self.me)
+        g = Group.objects.create(id='g1'); self.me.groups.add(g); o['groupmate'].groups.add(g); o['invitee'].invited_groups.add(g)
+        g2 = Group.objects.create(id='g2'); o['inviter'].groups.add(g2); self.me.invited_groups.add(g2)
+        o['blocker'].blocked.add(self.me); o['blocker'].connections.add(self.me)
+        ConnectionRequest.objects.create(from_user=self.me, to_user=o['requested'])
+        ConnectionRequest.objects.create(from_user=o['requester'], to_user=self.me)
+        owner = make_user('owner'); owner.connections.add(self.me, o['party_only'])
+        self.party_stick_id = str(Party.objects.create(user=owner).id) + '0'
+
+    def test_engine_rule_matches_library_plus_pending_requests(self):
+        expected = {'stranger': False, 'conn_out': True, 'conn_in': True, 'groupmate': True, 'invitee': True,
+                    'inviter': True, 'blocker': False, 'requested': True, 'requester': True, 'party_only': False}
+        for name, allowed in expected.items():
+            self.assertEqual(is_authorized_for(self.me, name), allowed, name)
+            library = stick_protocol.is_authorized_for(self.me, name)
+            if name in ('requested', 'requester'):
+                self.assertFalse(library, name)          # the library does not know about requests
+            else:
+                self.assertEqual(library, allowed, name)
+        self.assertTrue(is_authorized_for(self.me, 'me'))
+        self.assertFalse(is_authorized_for(self.me, 'nobody'))
+        self.assertTrue(is_authorized_for(self.me, 'party_only', self.party_stick_id))
+        self.assertFalse(is_authorized_for(self.me, 'stranger', self.party_stick_id))
+        self.assertFalse(is_authorized_for(self.me, 'blocker', self.party_stick_id))
+
+    def test_query_count_does_not_grow_with_targets(self):
+        group = Group.objects.create(id='big'); self.me.groups.add(group)
+        members = [make_user('m%d' % i) for i in range(30)]
+        for member in members:
+            member.groups.add(group)
+        login_as(self, self.me)
+        with CaptureQueriesContext(connection) as small:
+            self.client.post('/api/fetch-pkbs/', {'users_id': ['m0', 'm1']})
+        with CaptureQueriesContext(connection) as large:
+            self.client.post('/api/fetch-pkbs/', {'users_id': ['m%d' % i for i in range(30)]})
+        # The library's own bundle assembly costs a few queries per target; the authorisation check must not add
+        # per-target queries on top (it did when it called the library rule for each target).
+        per_target = (len(large) - len(small)) / 28
+        self.assertLessEqual(per_target, 6, (len(small), len(large)))
+
+    @override_settings(ENFORCE_BUNDLE_AUTH=True)
+    def test_connection_request_flow_is_allowed_end_to_end(self):
+        login_as(self, self.me)
+        # Sending a request: the app creates the request, then asks for a stick id with the stranger, then bundles.
+        body = {'groups_ids': [], 'connections_ids': ['requested'], 'is_sticky': True, 'is_profile': False,
+                'type': 'multi'}
+        response = self.client.post('/api/fetch-uploaded-sks/', body)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.client.post('/api/fetch-pkbs/', {'users_id': ['me', 'requested']}).status_code, 200)
+        # The same with a user nobody asked for is refused, so no Party can be created around them.
+        body['connections_ids'] = ['stranger']
+        self.assertEqual(self.client.post('/api/fetch-uploaded-sks/', body).status_code, 403)
+        # Accepting: the receiver fetches the sender's bundle while the request still exists.
+        login_as(self, self.others['requester'])
+        self.assertEqual(self.client.get('/api/fetch-pkb/?id=me').status_code, 200)
+        ConnectionRequest.objects.filter(from_user=self.others['requester'], to_user=self.me).delete()
+        self.assertEqual(self.client.get('/api/fetch-pkb/?id=me').status_code, 403)
 
 
 class TestPasswordLockouts(APITestCase):
