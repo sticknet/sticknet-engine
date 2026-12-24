@@ -18,7 +18,11 @@ CIPHER = 88
 MAX_KEY_ID = 2 ** 31 - 1
 STICK_ID = re.compile(r'^[0-9a-fA-F-]{36}\d{1,9}$')
 MAX_SENDER_KEY = 500
+# Keys uploaded in one request. Prekey refills are a few dozen; registration uploads ten.
 MAX_LIST = 500
+# Targets of one bundle or sender-key request. A profile share reaches every connection of the caller at once, so
+# this is bounded by the largest connection list the app allows, not by a typical request.
+MAX_ID_LIST = 5000
 
 
 def _fail(field, why):
@@ -61,7 +65,7 @@ def string_field(data, field, maximum, pattern=None):
 
 def id_list_field(data, field):
     value = data.get(field)
-    if not isinstance(value, list) or len(value) > MAX_LIST or not all(isinstance(v, str) and 0 < len(v) <= 100 for v in value):
+    if not isinstance(value, list) or len(value) > MAX_ID_LIST or not all(isinstance(v, str) and 0 < len(v) <= 100 for v in value):
         _fail(field, 'expected a list of ids')
     return value
 
@@ -124,7 +128,7 @@ def validate_sender_key_upload(data):
     string_field(data, 'for_user', 100)
 
 
-def validate_sender_keys_upload(data):
+def validate_sender_keys_upload(data, uploader_id):
     users_id = id_list_field(data, 'users_id')
     keys = data.get('keys')
     if not isinstance(keys, dict):
@@ -132,13 +136,14 @@ def validate_sender_keys_upload(data):
     for user_id in users_id:
         key = keys.get(user_id)
         validate_sender_key(key, 'keys')
-        if user_id != str(data.get('_user_id', user_id)):
+        if user_id != str(uploader_id):
+            # Another member's key names its recipient; the uploader's own entry is their encryption sender key.
             string_field(key, 'for_user', 100)
 
 
 def validate_standard_sender_keys_upload(data):
     string_field(data, 'stick_id', 100)
     keys = data.get('keys_to_upload')
-    if not isinstance(keys, dict) or len(keys) > MAX_LIST or not all(
+    if not isinstance(keys, dict) or len(keys) > MAX_ID_LIST or not all(
             isinstance(k, str) and isinstance(v, str) and len(v) <= MAX_SENDER_KEY for k, v in keys.items()):
         _fail('keys_to_upload', 'expected an object of sender keys')

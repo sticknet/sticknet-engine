@@ -125,6 +125,16 @@ class TestRotationsAndLows(APITestCase):
         self.assertEqual(str(device.chat_id), str(result['bundle']['one_time_id']))
         self.assertNotEqual(device.chat_id, 'old')
 
+    def test_login_bundle_survives_a_sender_key_whose_pre_key_was_pruned(self):
+        ik = IdentityKey.objects.get(user=self.user)
+        EncryptionSenderKey.objects.create(user=self.user, key_id=7, party_id=PARTY_ID, chain_id=0, step=1, key='k',
+                                           identity_key=ik, pre_key=None)
+        Device.objects.create(user=self.user, device_id='d1', name='phone', chat_id='old')
+        result = stick_protocol.verify_password_and_get_keys({'password_hash': TEST_PASSWORD_HASH, 'device_id': 'd1', 'device_name': 'phone'}, self.user)
+        self.assertTrue(result['verify'])
+        self.assertEqual(result['bundle']['sender_keys'][0]['pre_key_id'], None)
+        self.assertEqual(result['bundle']['sender_keys'][0]['stick_id'], STICK_ID)
+
     def test_active_stick_id_without_a_session_is_reported_not_raised(self):
         self.assertEqual(stick_protocol.get_active_stick_id({'party_id': PARTY_ID}, self.user), {'exists': False})
         ik = IdentityKey.objects.get(user=self.user)
@@ -256,6 +266,15 @@ class TestEngineEndpoints(APITestCase):
         self.assertEqual(self.client.post('/api/fetch-pkbs/', {'users_id': [{'id': 'other'}]}, format='json').status_code, 400)
         self.assertEqual(self.client.post('/api/upload-standard-sks/', {'stick_id': STICK_ID, 'keys_to_upload': ['x']}, format='json').status_code, 400)
         self.assertEqual(DecryptionSenderKey.objects.filter(of_user=self.me).count(), 1)
+
+    def test_bundle_target_list_allows_a_large_profile_share_but_not_an_unbounded_one(self):
+        from keys import validation
+        from rest_framework.exceptions import ValidationError
+        validation.id_list_field({'users_id': ['u%d' % i for i in range(5000)]}, 'users_id')
+        with self.assertRaises(ValidationError):
+            validation.id_list_field({'users_id': ['u%d' % i for i in range(5001)]}, 'users_id')
+        with self.assertRaises(ValidationError):
+            validation.id_list_field({'users_id': ['ok', 7]}, 'users_id')
 
     def test_authorization_context_still_adds_only_pending_requests(self):
         from keys.protocol import is_authorized_for

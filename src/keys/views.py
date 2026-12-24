@@ -254,7 +254,7 @@ class UploadSenderKeys(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        validation.validate_sender_keys_upload(dict(request.data, _user_id=request.user.id))
+        validation.validate_sender_keys_upload(request.data, uploader_id=request.user.id)
         stick_protocol.process_sender_keys(request.data, request.user)
         return Response({"success": True})
 
@@ -333,7 +333,7 @@ class Login(generics.GenericAPIView):
                                                              of_user=group.display_name.user, for_user=user).first()
                     if dsk:
                         DSKs.append(
-                            {'key': dsk.key, 'identity_key_id': dsk.identity_key.key_id, 'pre_key_id': dsk.pre_key.key_id,
+                            {'key': dsk.key, 'identity_key_id': dsk.identity_key.key_id, 'pre_key_id': dsk.pre_key.key_id if dsk.pre_key_id else None,
                              'sender_id': group.display_name.user.id, 'stick_id': group.display_name.stick_id})
                         DSKs_ids.append(dsk.id)
                 if group.cover and group.cover.user.id != user.id:
@@ -341,7 +341,7 @@ class Login(generics.GenericAPIView):
                                                              of_user=group.cover.user, for_user=user).first()
                     if dsk:
                         DSKs.append(
-                            {'key': dsk.key, 'identity_key_id': dsk.identity_key.key_id, 'pre_key_id': dsk.pre_key.key_id,
+                            {'key': dsk.key, 'identity_key_id': dsk.identity_key.key_id, 'pre_key_id': dsk.pre_key.key_id if dsk.pre_key_id else None,
                              'sender_id': group.cover.user.id, 'stick_id': group.cover.stick_id})
                         DSKs_ids.append(dsk.id)
             response['bundle']['DSKs'] = DSKs
