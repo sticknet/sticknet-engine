@@ -326,6 +326,10 @@ class TestEngineEndpoints(APITestCase):
         self.assertEqual(DecryptionSenderKey.objects.filter(of_user=self.me, pre_key__isnull=True).count(), 2)
         self.assertEqual(self.client.post('/api/upload-sks/', {'users_id': ['other'], 'keys': {'other': dict(sk, pre_key_id='x')}}, format='json').status_code, 400)
         self.assertEqual(self.client.post('/api/upload-sks/', {'users_id': 'other', 'keys': {}}, format='json').status_code, 400)
+        own = {'identity_key_id': 1, 'key': 'k', 'stick_id': STICK_ID[:-1] + '4'}
+        self.assertEqual(self.client.post('/api/upload-sks/', {'users_id': ['me'], 'keys': {'me': own}}, format='json').status_code, 400)
+        self.assertEqual(self.client.post('/api/upload-sks/', {'users_id': ['me'], 'keys': {'me': dict(own, id=9)}}, format='json').status_code, 200)
+        self.assertEqual(EncryptionSenderKey.objects.filter(user=self.me, key_id=9, pre_key__isnull=True).count(), 1)
         self.assertEqual(self.client.post('/api/fetch-pkbs/', {'users_id': [{'id': 'other'}]}, format='json').status_code, 400)
         self.assertEqual(self.client.post('/api/upload-standard-sks/', {'stick_id': STICK_ID, 'keys_to_upload': ['x']}, format='json').status_code, 400)
         self.assertEqual(self.client.post('/api/upload-standard-sks/', {'stick_id': STICK_ID, 'keys_to_upload': {'r': ''}}, format='json').status_code, 400)

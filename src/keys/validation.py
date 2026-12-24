@@ -157,8 +157,11 @@ def validate_sender_keys_upload(data, uploader_id):
         key = keys.get(user_id)
         validate_sender_key(key, 'keys')
         if user_id != str(uploader_id):
-            # Another member's key names its recipient; the uploader's own entry is their encryption sender key.
+            # Another member's key names its recipient.
             string_field(key, 'for_user', 100)
+        else:
+            # The uploader's own entry is their encryption sender key, stored under its own key id.
+            int_field(key, 'id')
 
 
 def validate_standard_sender_keys_upload(data):
