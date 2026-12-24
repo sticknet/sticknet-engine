@@ -5,14 +5,14 @@ authorisation helpers, exercised through the library as the engine installs it.
 import datetime
 import io
 
-from django.core.management import call_command
+from django.core.management import call_command, CommandError
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from groups.models import Group
 from keys.protocol import stick_protocol
 from stick_protocol.models import EncryptionSenderKey, DecryptionSenderKey, IdentityKey, SignedPreKey, PreKey, Party
-from stick_protocol.stick_protocol import StickProtocol
+from stick_protocol.stick_protocol import StickProtocol, KeyIdConflict
 from users.models import User, Device
 
 from .test_audit_step2 import make_user, login_as, TEST_PASSWORD_HASH, PARTY_ID, STICK_ID
@@ -63,6 +63,14 @@ class TestPrunePreKeys(APITestCase):
         self.assertEqual(later['deleted'], 2)
         self.assertEqual(set(PreKey.objects.filter(user=self.user).values_list('key_id', flat=True)), {3, 4, 6})
 
+    def test_negative_grace_is_refused_everywhere(self):
+        with self.assertRaises(ValueError):
+            StickProtocol.prune_pre_keys(older_than_days=-1, apply=True)
+        self.assertEqual(PreKey.objects.filter(user=self.user).count(), 6)
+        with self.assertRaises(CommandError):
+            call_command('prune_pre_keys', '--days', '-1', '--apply', stdout=io.StringIO(), stderr=io.StringIO())
+        self.assertEqual(PreKey.objects.filter(user=self.user).count(), 6)
+
     def test_management_command_defaults_to_dry_run(self):
         out = io.StringIO()
         call_command('prune_pre_keys', stdout=out)
@@ -97,15 +105,33 @@ class TestRotationsAndLows(APITestCase):
     def rotate_ik(self, key_id, public):
         stick_protocol.update_active_ik({'id': key_id, 'public': public, 'cipher': 'c', 'salt': 's', 'timestamp': '2'}, self.user)
 
+    def active_ik_ids(self):
+        return list(IdentityKey.objects.filter(user=self.user, active=True).values_list('key_id', flat=True))
+
     def test_rotation_leaves_exactly_one_active_key_and_retries_are_idempotent(self):
         self.rotate_ik(2, 'ik2')
-        self.assertEqual(list(IdentityKey.objects.filter(user=self.user, active=True).values_list('key_id', flat=True)), [2])
-        self.rotate_ik(2, 'ik2-again')          # the client retried after a timeout
+        self.assertEqual(self.active_ik_ids(), [2])
+        self.rotate_ik(2, 'ik2')                # the client retried after a timeout
         self.assertEqual(IdentityKey.objects.filter(user=self.user, key_id=2).count(), 1)
-        self.assertEqual(IdentityKey.objects.get(user=self.user, key_id=2).public, 'ik2-again')
-        self.assertEqual(IdentityKey.objects.filter(user=self.user, active=True).count(), 1)
+        self.assertEqual(self.active_ik_ids(), [2])
         stick_protocol.update_active_spk({'id': 2, 'public': 'spk2', 'signature': 'g', 'cipher': 'c', 'salt': 's', 'timestamp': '2'}, self.user)
         self.assertEqual(list(SignedPreKey.objects.filter(user=self.user, active=True).values_list('key_id', flat=True)), [2])
+
+    def test_a_late_retry_does_not_reinstate_a_superseded_key(self):
+        self.rotate_ik(2, 'ik2')
+        self.rotate_ik(3, 'ik3')
+        self.rotate_ik(2, 'ik2')                # a delayed retry of the earlier rotation
+        self.assertEqual(self.active_ik_ids(), [3])
+        self.assertEqual(IdentityKey.objects.get(user=self.user, key_id=2).public, 'ik2')
+
+    def test_a_repeated_key_id_with_other_material_is_a_conflict_and_changes_nothing(self):
+        self.rotate_ik(2, 'ik2')
+        with self.assertRaises(KeyIdConflict):
+            self.rotate_ik(2, 'another-device-ik2')
+        self.assertEqual(IdentityKey.objects.get(user=self.user, key_id=2).public, 'ik2')
+        self.assertEqual(self.active_ik_ids(), [2])
+        with self.assertRaises(KeyIdConflict):
+            stick_protocol.update_active_spk({'id': 1, 'public': 'other-spk1', 'signature': 'g', 'cipher': 'c', 'salt': 's', 'timestamp': '2'}, self.user)
 
     def test_two_active_keys_are_healed_to_the_newest(self):
         # The state the old code could leave when a rotation was interrupted between create and deactivate.
@@ -177,8 +203,7 @@ class TestBulkAuthorization(APITestCase):
         allowed = stick_protocol.is_authorized_for_many(self.me, list(expected))
         for name, ok in expected.items():
             self.assertEqual(name in allowed, ok, name)
-            if name != 'ghost':
-                self.assertEqual(stick_protocol.is_authorized_for(self.me, name), ok, name)
+            self.assertEqual(stick_protocol.is_authorized_for(self.me, name), ok, name)
 
     def test_session_admits_party_only_members_and_nobody_else(self):
         allowed = stick_protocol.is_authorized_for_many(self.me, ['party_only', 'stranger', 'blocker'], self.party_stick_id)
@@ -199,6 +224,10 @@ class TestBulkAuthorization(APITestCase):
         self.o['invitee'].invited_groups.add(group)
         self.assertEqual(stick_protocol.session_member_ids(group.id + '0'), {'me', 'groupmate'})
         self.assertEqual(stick_protocol.session_member_ids('n' * 36 + '0'), set())
+        # Restricted to the ids asked about, the owner included only when asked.
+        self.assertEqual(stick_protocol.session_member_ids(self.party_stick_id, among={'party_only', 'stranger'}), {'party_only'})
+        self.assertEqual(stick_protocol.session_member_ids(self.party_stick_id, among={'owner', 'me'}), {'owner', 'me'})
+        self.assertEqual(stick_protocol.session_member_ids(group.id + '0', among={'groupmate', 'invitee'}), {'groupmate'})
 
     def test_bulk_query_count_is_bounded(self):
         from django.db import connection
@@ -255,6 +284,10 @@ class TestEngineEndpoints(APITestCase):
         self.assertEqual(self.client.post('/api/update-active-ik/', dict(ik, public=None), format='json').status_code, 400)
         self.assertEqual(self.client.post('/api/update-active-ik/', ik, format='json').status_code, 200)
         self.assertEqual(IdentityKey.objects.filter(user=self.me, active=True).count(), 1)
+        # The same id from another device with other material: refused, nothing changes.
+        self.assertEqual(self.client.post('/api/update-active-ik/', dict(ik, public='Z' * 44), format='json').status_code, 409)
+        self.assertEqual(IdentityKey.objects.get(user=self.me, key_id=2).public, 'A' * 44)
+        self.assertEqual(self.client.post('/api/update-active-spk/', dict(spk, public='Z' * 44), format='json').status_code, 409)
 
         other = make_user('other')
         sk = {'pre_key_id': 1, 'identity_key_id': 1, 'key': 'k', 'stick_id': STICK_ID, 'for_user': 'other'}

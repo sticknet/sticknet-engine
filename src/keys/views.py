@@ -11,6 +11,7 @@ from groups.models import Group
 from sticknet.permissions import LimitedAccessPermission
 from users.serializers import UserSerializer
 from stick_protocol.models import DecryptionSenderKey, PendingKey
+from stick_protocol.stick_protocol import KeyIdConflict
 from vault.models import File, VaultNote
 from firebase_admin import auth
 from keys.protocol import stick_protocol, audit_log, bundle_targets_denied, stick_id_request_denied
@@ -280,7 +281,10 @@ class UpdateActiveSPK(APIView):
             if user is None:
                 return Response(status=status.HTTP_401_UNAUTHORIZED)
             validation.validate_signed_pre_key(request.data)
-            stick_protocol.update_active_spk(request.data, user)
+            try:
+                stick_protocol.update_active_spk(request.data, user)
+            except KeyIdConflict:
+                return Response({'detail': 'key id already in use'}, status=status.HTTP_409_CONFLICT)
         return Response(status=status.HTTP_200_OK)
 
 
@@ -293,7 +297,10 @@ class UpdateActiveIK(APIView):
             if user is None:
                 return Response(status=status.HTTP_401_UNAUTHORIZED)
             validation.validate_identity_key(request.data)
-            stick_protocol.update_active_ik(request.data, user)
+            try:
+                stick_protocol.update_active_ik(request.data, user)
+            except KeyIdConflict:
+                return Response({'detail': 'key id already in use'}, status=status.HTTP_409_CONFLICT)
         return Response(status=status.HTTP_200_OK)
 
 
