@@ -58,6 +58,7 @@ class UploadPreKeyBundle(APIView):
     permission_classes = [LimitedAccessPermission]
 
     def post(self, request):
+        validation.object_body(request.data)
         if 'ethereum_address' in request.data and request.data['ethereum_address'] != None:
             auth_id = request.data['ethereum_address']
             user = User.objects.get(ethereum_address=auth_id)
@@ -135,7 +136,7 @@ class FetchPreKeyBundles(APIView):
 
     def post(self, request):
         # You can either provide in the request a list of `users_id` or just a `group_id`.
-        stick_id = request.data.get('stick_id')
+        stick_id = validation.object_body(request.data).get('stick_id')
         if "users_id" in request.data:
             # One PreKey is consumed per list entry while the response is keyed by user, so a repeated id would
             # drain that user's pool in a single, singly-throttled request.

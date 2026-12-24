@@ -2,6 +2,7 @@
 Audit remediation, step 5: server library 1.3.1. The prune command, the low-severity findings S8 to S11 and the bulk
 authorisation helpers, exercised through the library as the engine installs it.
 """
+import base64
 import datetime
 import io
 
@@ -20,6 +21,16 @@ from .test_audit_step2 import make_user, login_as, TEST_PASSWORD_HASH, PARTY_ID,
 
 def days_ago(n):
     return timezone.now() - datetime.timedelta(days=n)
+
+
+def b64(byte, size):
+    return base64.b64encode(bytes([byte]) * size).decode()
+
+
+# Material of the sizes the clients produce: 33-byte public key, 64-byte cipher (IV and padded private key), 32-byte
+# salt, 64-byte signature.
+PUB, CIPHER, SALT, SIG = b64(0x05, 33), b64(0x63, 64), b64(0x73, 32), b64(0x67, 64)
+PUB2 = b64(0x06, 33)
 
 
 class TestPrunePreKeys(APITestCase):
@@ -256,49 +267,98 @@ class TestEngineEndpoints(APITestCase):
         self.assertEqual(response.data['step'], 3)
 
     def test_malformed_key_uploads_are_refused_before_anything_is_stored(self):
-        good = {'id': 5, 'public': 'A' * 44, 'cipher': 'B' * 88, 'salt': 'C' * 44}
+        good = {'id': 5, 'public': PUB, 'cipher': CIPHER, 'salt': SALT}
         before = PreKey.objects.filter(user=self.me).count()
         bad_bodies = [
             {'pre_keys': 'not a list', 'next_pre_key_id': 6},
-            {'pre_keys': [dict(good, public='A' * 43)], 'next_pre_key_id': 6},
-            {'pre_keys': [dict(good, cipher='not base64!' + 'B' * 77)], 'next_pre_key_id': 6},
+            {'pre_keys': [dict(good, public=PUB[:-1])], 'next_pre_key_id': 6},
+            {'pre_keys': [dict(good, cipher='not base64!' + CIPHER[11:])], 'next_pre_key_id': 6},
+            {'pre_keys': [dict(good, salt=b64(0x78, 33))], 'next_pre_key_id': 6},       # 44 characters, 33 bytes
+            {'pre_keys': [dict(good, salt=SALT[:-1] + 'A')], 'next_pre_key_id': 6},    # bad padding
+            {'pre_keys': [dict(good, public=PUB + '\n')], 'next_pre_key_id': 6},
             {'pre_keys': [dict(good, id=-1)], 'next_pre_key_id': 6},
             {'pre_keys': [dict(good, id=True)], 'next_pre_key_id': 6},
+            {'pre_keys': [dict(good, id=5.9)], 'next_pre_key_id': 6},
+            {'pre_keys': [dict(good, id='5.0')], 'next_pre_key_id': 6},
             {'pre_keys': [good], 'next_pre_key_id': 'soon'},
             {'pre_keys': [good]},
+            [good],
+            'pre_keys',
         ]
         for body in bad_bodies:
             response = self.client.post('/api/upload-pre-keys/', body, format='json')
             self.assertEqual(response.status_code, 400, body)
+        # A JSON number too large for a float is parsed as infinity; still a 400, not a 500.
+        response = self.client.post('/api/upload-pre-keys/', '{"pre_keys": [], "next_pre_key_id": 1e400}', content_type='application/json')
+        self.assertEqual(response.status_code, 400)
         self.assertEqual(PreKey.objects.filter(user=self.me).count(), before)
         response = self.client.post('/api/upload-pre-keys/', {'pre_keys': [good], 'next_pre_key_id': 6}, format='json')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(PreKey.objects.filter(user=self.me).count(), before + 1)
 
     def test_malformed_rotations_and_sender_keys_are_refused(self):
-        spk = {'id': 2, 'public': 'A' * 44, 'signature': 'S' * 88, 'cipher': 'B' * 88, 'salt': 'C' * 44, 'timestamp': '1700000000000'}
+        spk = {'id': 2, 'public': PUB, 'signature': SIG, 'cipher': CIPHER, 'salt': SALT, 'timestamp': '1700000000000'}
         self.assertEqual(self.client.post('/api/update-active-spk/', dict(spk, signature='short'), format='json').status_code, 400)
         self.assertEqual(self.client.post('/api/update-active-spk/', dict(spk, timestamp='yesterday'), format='json').status_code, 400)
+        self.assertEqual(self.client.post('/api/update-active-spk/', dict(spk, timestamp='\u00b2'), format='json').status_code, 400)
+        self.assertEqual(self.client.post('/api/update-active-spk/', [spk], format='json').status_code, 400)
         self.assertEqual(self.client.post('/api/update-active-spk/', spk, format='json').status_code, 200)
-        ik = {'id': 2, 'public': 'A' * 44, 'cipher': 'B' * 88, 'salt': 'C' * 44, 'timestamp': 1700000000000}
+        ik = {'id': 2, 'public': PUB, 'cipher': CIPHER, 'salt': SALT, 'timestamp': 1700000000000}
         self.assertEqual(self.client.post('/api/update-active-ik/', dict(ik, public=None), format='json').status_code, 400)
         self.assertEqual(self.client.post('/api/update-active-ik/', ik, format='json').status_code, 200)
         self.assertEqual(IdentityKey.objects.filter(user=self.me, active=True).count(), 1)
         # The same id from another device with other material: refused, nothing changes.
-        self.assertEqual(self.client.post('/api/update-active-ik/', dict(ik, public='Z' * 44), format='json').status_code, 409)
-        self.assertEqual(IdentityKey.objects.get(user=self.me, key_id=2).public, 'A' * 44)
-        self.assertEqual(self.client.post('/api/update-active-spk/', dict(spk, public='Z' * 44), format='json').status_code, 409)
+        self.assertEqual(self.client.post('/api/update-active-ik/', dict(ik, public=PUB2), format='json').status_code, 409)
+        self.assertEqual(IdentityKey.objects.get(user=self.me, key_id=2).public, PUB)
+        self.assertEqual(self.client.post('/api/update-active-spk/', dict(spk, public=PUB2), format='json').status_code, 409)
 
         other = make_user('other')
         sk = {'pre_key_id': 1, 'identity_key_id': 1, 'key': 'k', 'stick_id': STICK_ID, 'for_user': 'other'}
         self.assertEqual(self.client.post('/api/upload-sk/', dict(sk, stick_id='not a stick id'), format='json').status_code, 400)
+        self.assertEqual(self.client.post('/api/upload-sk/', dict(sk, stick_id=STICK_ID + '\n'), format='json').status_code, 400)
+        self.assertEqual(self.client.post('/api/upload-sk/', dict(sk, stick_id=STICK_ID[:-1] + '\u0663'), format='json').status_code, 400)
         self.assertEqual(self.client.post('/api/upload-sk/', dict(sk, key='k' * 501), format='json').status_code, 400)
         self.assertEqual(self.client.post('/api/upload-sk/', sk, format='json').status_code, 200)
+        # A session built from a bundle without a one-time PreKey (exhausted pool) has no pre_key_id: accepted.
+        no_pk = {k: v for k, v in sk.items() if k != 'pre_key_id'}
+        self.assertEqual(self.client.post('/api/upload-sk/', dict(no_pk, stick_id=STICK_ID[:-1] + '2'), format='json').status_code, 200)
+        self.assertEqual(self.client.post('/api/upload-sk/', dict(sk, pre_key_id=None, stick_id=STICK_ID[:-1] + '3'), format='json').status_code, 200)
+        self.assertEqual(DecryptionSenderKey.objects.filter(of_user=self.me, pre_key__isnull=True).count(), 2)
         self.assertEqual(self.client.post('/api/upload-sks/', {'users_id': ['other'], 'keys': {'other': dict(sk, pre_key_id='x')}}, format='json').status_code, 400)
         self.assertEqual(self.client.post('/api/upload-sks/', {'users_id': 'other', 'keys': {}}, format='json').status_code, 400)
         self.assertEqual(self.client.post('/api/fetch-pkbs/', {'users_id': [{'id': 'other'}]}, format='json').status_code, 400)
         self.assertEqual(self.client.post('/api/upload-standard-sks/', {'stick_id': STICK_ID, 'keys_to_upload': ['x']}, format='json').status_code, 400)
-        self.assertEqual(DecryptionSenderKey.objects.filter(of_user=self.me).count(), 1)
+        self.assertEqual(self.client.post('/api/upload-standard-sks/', {'stick_id': STICK_ID, 'keys_to_upload': {'r': ''}}, format='json').status_code, 400)
+        self.assertEqual(self.client.post('/api/get-active-stick-id/', [PARTY_ID], format='json').status_code, 400)
+        self.assertEqual(self.client.post('/api/fetch-pkbs/', ['other'], format='json').status_code, 400)
+        self.assertEqual(DecryptionSenderKey.objects.filter(of_user=self.me).count(), 3)
+
+    def test_registration_salt_and_local_id_are_checked(self):
+        from .test_keys_views import upload_pkb_body
+        from .test_audit_step2 import limited_access
+        User.objects.create(username='newcomer', phone='+16501110000', phone_hash='h', finished_registration=False)
+        limited_access(self, "+16501110000")
+        body = dict(upload_pkb_body, phone='+16501110000')
+        salt_field, id_field = 'password_salt', 'local_id'
+        for bad in ({salt_field: 'not-base64'}, {salt_field: b64(0x78, 33)}, {id_field: 2 ** 31}):
+            self.assertEqual(self.client.post('/api/upload-pkb/', dict(body, **bad), format='json').status_code, 400, bad)
+
+    def test_prune_job_runs_under_the_advisory_lock(self):
+        from django.db import connection
+        out = io.StringIO()
+        call_command('prune_pre_keys_job', '--days', '7', stdout=out)
+        self.assertIn('prune_pre_keys dry run', out.getvalue())
+        # Lock held by another session (another instance): the job steps aside without touching anything.
+        other = connection.copy()
+        try:
+            with other.cursor() as cursor:
+                cursor.execute('SELECT pg_advisory_lock(%s)', [0x5354_4943_4b50_5245])
+                out = io.StringIO()
+                call_command('prune_pre_keys_job', '--apply', stdout=out)
+                self.assertIn('another instance holds the lock', out.getvalue())
+                cursor.execute('SELECT pg_advisory_unlock(%s)', [0x5354_4943_4b50_5245])
+        finally:
+            other.close()
 
     def test_bundle_target_list_allows_a_large_profile_share_but_not_an_unbounded_one(self):
         from keys import validation

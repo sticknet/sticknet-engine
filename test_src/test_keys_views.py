@@ -14,7 +14,7 @@ from photos.models import Image
 # The client sends an Argon2 hash of the password and its salt; the server only stores and compares them, so any
 # string works as a fixture.
 TEST_PASSWORD_HASH = 'test-fixture-password-hash-not-a-credential'
-TEST_PASSWORD_SALT = 'test-fixture-password-salt'
+TEST_PASSWORD_SALT = base64.b64encode(b'fixture-salt-32-bytes-not-secret').decode()  # 32 bytes, as the clients send it
 
 
 def set_up_user(self):
