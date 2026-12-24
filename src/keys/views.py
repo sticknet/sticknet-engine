@@ -15,6 +15,7 @@ from vault.models import File, VaultNote
 from firebase_admin import auth
 from keys.protocol import stick_protocol, audit_log, bundle_targets_denied, stick_id_request_denied
 from keys.throttles import BundleThrottle
+from keys import validation
 
 
 def parse_bool(value, default=True):
@@ -65,6 +66,7 @@ class UploadPreKeyBundle(APIView):
         else:
             auth_id = request.data['email'].lower()
             user = User.objects.get(email=auth_id)
+        validation.validate_pre_key_bundle_upload(request.data)
         stick_protocol.process_pre_key_bundle(request.data, user)
         LimitedAccessToken.objects.get(auth_id=auth_id).delete()
         party = user.parties.get(individual=False)
@@ -88,6 +90,7 @@ class UploadPreKeys(APIView):
             user = locked_user_if_session_alive(request)
             if user is None:
                 return Response(status=status.HTTP_401_UNAUTHORIZED)
+            validation.validate_pre_keys_upload(request.data)
             stick_protocol.process_pre_keys(request.data, user)
         return Response(status=status.HTTP_200_OK)
 
@@ -135,7 +138,7 @@ class FetchPreKeyBundles(APIView):
         if "users_id" in request.data:
             # One PreKey is consumed per list entry while the response is keyed by user, so a repeated id would
             # drain that user's pool in a single, singly-throttled request.
-            users_id = list(dict.fromkeys(str(u) for u in request.data["users_id"]))
+            users_id = list(dict.fromkeys(validation.id_list_field(request.data, 'users_id')))
         else:
             group_id = request.data["group_id"]
             member = (request.user.groups.filter(id=group_id).exists()
@@ -221,7 +224,11 @@ class GetActiveStickId(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        validation.string_field(request.data, 'party_id', 100)
         response = stick_protocol.get_active_stick_id(request.data, request.user)
+        if not response.get('exists', True):
+            # No sticky session for this party yet (server library 1.3.1, audit S10): the client creates one first.
+            return Response(status=status.HTTP_404_NOT_FOUND)
         return Response(response)
 
 
@@ -233,6 +240,7 @@ class UploadSenderKey(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        validation.validate_sender_key_upload(request.data)
         stick_protocol.process_sender_key(request.data, request.user)
         return Response(status=status.HTTP_200_OK)
 
@@ -246,6 +254,7 @@ class UploadSenderKeys(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        validation.validate_sender_keys_upload(dict(request.data, _user_id=request.user.id))
         stick_protocol.process_sender_keys(request.data, request.user)
         return Response({"success": True})
 
@@ -257,6 +266,7 @@ class UploadStandardSenderKeys(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        validation.validate_standard_sender_keys_upload(request.data)
         stick_protocol.process_standard_sender_keys(request.data, request.user)
         return Response(status=status.HTTP_200_OK)
 
@@ -269,6 +279,7 @@ class UpdateActiveSPK(APIView):
             user = locked_user_if_session_alive(request)
             if user is None:
                 return Response(status=status.HTTP_401_UNAUTHORIZED)
+            validation.validate_signed_pre_key(request.data)
             stick_protocol.update_active_spk(request.data, user)
         return Response(status=status.HTTP_200_OK)
 
@@ -281,6 +292,7 @@ class UpdateActiveIK(APIView):
             user = locked_user_if_session_alive(request)
             if user is None:
                 return Response(status=status.HTTP_401_UNAUTHORIZED)
+            validation.validate_identity_key(request.data)
             stick_protocol.update_active_ik(request.data, user)
         return Response(status=status.HTTP_200_OK)
 

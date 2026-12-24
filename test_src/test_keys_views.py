@@ -1,3 +1,5 @@
+import base64
+
 from knox.models import AuthToken
 from users.models import User, LimitedAccessToken, Device, Preferences
 from rest_framework.test import APITestCase
@@ -228,10 +230,10 @@ class TestUploadSenderKey(APITestCase):
     def test_upload_sender_key(self):
         response = self.client.post('/api/upload-sk/',
                                     {'pre_key_id': 54, 'identity_key_id': 2, 'for_user': '1', 'key': 'key',
-                                     'stick_id': 'stick_id'})
+                                     'stick_id': SENDER_KEY_STICK_ID})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
-            DecryptionSenderKey.objects.filter(for_user=self.user_1, of_user=self.user, stick_id='stick_id').exists(),
+            DecryptionSenderKey.objects.filter(for_user=self.user_1, of_user=self.user, stick_id=SENDER_KEY_STICK_ID).exists(),
             True)
 
 
@@ -245,17 +247,17 @@ class TestUploadSenderKeys(APITestCase):
         response = self.client.post('/api/upload-sks/', {'users_id': ['1', '2'],
                                                          'keys':
                                                              {'1': {'pre_key_id': 54, 'identity_key_id': 2,
-                                                                    'key': 'key', 'stick_id': 'stick_id',
+                                                                    'key': 'key', 'stick_id': SENDER_KEY_STICK_ID,
                                                                     'for_user': '1'},
                                                               '2': {'pre_key_id': 54, 'identity_key_id': 2,
-                                                                    'key': 'key', 'stick_id': 'stick_id',
+                                                                    'key': 'key', 'stick_id': SENDER_KEY_STICK_ID,
                                                                     'for_user': '2'}}})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
-            DecryptionSenderKey.objects.filter(of_user=self.user, for_user=self.user_1, stick_id='stick_id').exists(),
+            DecryptionSenderKey.objects.filter(of_user=self.user, for_user=self.user_1, stick_id=SENDER_KEY_STICK_ID).exists(),
             True)
         self.assertEqual(
-            DecryptionSenderKey.objects.filter(of_user=self.user, for_user=self.user_2, stick_id='stick_id').exists(),
+            DecryptionSenderKey.objects.filter(of_user=self.user, for_user=self.user_2, stick_id=SENDER_KEY_STICK_ID).exists(),
             True)
 
 
@@ -487,3 +489,5 @@ upload_pkb_body = {'password_hash': TEST_PASSWORD_HASH,
                    'device_name': 'iPhone 13 Pro'}
 
 upload_pre_keys = {'pre_keys': pre_keys, 'next_pre_key_id': 10}
+# A stick id as the clients produce it: the 36-character party or group id followed by the chain id.
+SENDER_KEY_STICK_ID = '33f54c2a-025b-4082-b296-e90dd2f0df780'
