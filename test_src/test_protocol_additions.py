@@ -8,11 +8,13 @@ import base64
 
 from django.test import override_settings
 from django.utils import timezone
-from rest_framework.test import APITestCase
+from knox.models import AuthToken
+from rest_framework.test import APITestCase, APIRequestFactory, force_authenticate
 
-from stick_protocol.models import DecryptionSenderKey, IdentityKey, PreKey, SignedPreKey
-from users.models import AppSettings, Device, User
-from vault.models import VaultNote
+from stick_protocol.models import DecryptionSenderKey, IdentityKey, Party, PreKey, SignedPreKey
+from users.models import AppSettings, Device, ProfilePicture, User
+from vault.models import File, VaultNote
+from vault.views import UploadFiles, CreateVaultNote, UpdateVaultNote
 
 from .test_access_controls import make_user, login_as, TEST_PASSWORD_HASH, NEW_SALT, STICK_ID
 from .test_keys_lifecycle import PUB, PUB2, CIPHER, SALT, SIG, b64
@@ -72,17 +74,22 @@ class TestBackupFormatV2AtTheApi(APITestCase):
         self.assertEqual(response.data['reason'], 'blocked')
         self.assertEqual(IdentityKey.objects.get(user=self.me).cipher, 'c')
 
-    def test_other_refusals_of_the_upgrade_are_not_password_failures(self):
+    def test_refusals_decided_before_the_password_neither_count_nor_clear_the_counter(self):
+        # The library refuses a malformed set (v1 ciphers, two salts) before it looks at the password, so a caller
+        # could pair a wrong password with such a set on purpose: the counter must not move either way.
         User.objects.filter(id='me').update(password_trials=3)
-        # A v1 cipher in an upgrade is the wrong format; a missing key is incomplete. Neither counts, and a right
-        # password resets the counter as a login would.
+        self.assertEqual(self.client.post('/api/upgrade-key-ciphers/', self.full_set(CIPHER, current='wrong'), format='json').data,
+                         {'success': False, 'reason': 'wrong_format'})
+        mixed = self.full_set(V2_CIPHER, current='wrong')
+        mixed['pre_keys'][0]['salt'] = b64(0x56, 32)
+        self.assertEqual(self.client.post('/api/upgrade-key-ciphers/', mixed, format='json').data, {'success': False, 'reason': 'salt_mismatch'})
+        self.assertEqual(User.objects.get(id='me').password_trials, 3, 'neither counted nor reset')
         self.assertEqual(self.client.post('/api/upgrade-key-ciphers/', self.full_set(CIPHER), format='json').data, {'success': False, 'reason': 'wrong_format'})
+        self.assertEqual(User.objects.get(id='me').password_trials, 3, 'a right password is not proven by a set the library never checked it for')
+        # `incomplete` is decided after the password was proven: it clears the counter like a login would.
         partial = self.full_set(V2_CIPHER)
         partial['pre_keys'] = partial['pre_keys'][1:]
         self.assertEqual(self.client.post('/api/upgrade-key-ciphers/', partial, format='json').data, {'success': False, 'reason': 'incomplete'})
-        mixed = self.full_set(V2_CIPHER)
-        mixed['pre_keys'][0]['salt'] = b64(0x56, 32)
-        self.assertEqual(self.client.post('/api/upgrade-key-ciphers/', mixed, format='json').data, {'success': False, 'reason': 'salt_mismatch'})
         self.assertEqual(User.objects.get(id='me').password_trials, 0)
         self.assertEqual(IdentityKey.objects.get(user=self.me).cipher, 'c')
 
@@ -116,10 +123,11 @@ class TestChangePasswordPayload(APITestCase):
         from vault.models import File
         kept = File.objects.create(user=self.me, cipher='old file cipher', preview_cipher='old preview', name='f', is_folder=False)
         empty = File.objects.create(user=self.me, cipher=None, name='g', is_folder=False)
+        File.objects.create(user=self.me, name='folder', is_folder=True, folder_type='normal')  # folders carry no cipher
         body = self.body()
         body['vault_cipher']['notes_cipher'].append({'id': 999999, 'cipher': 'for a note that is gone'})
         body['vault_cipher']['files_cipher'] += [{'id': 999999, 'cipher': 'x', 'preview_cipher': 'y'},
-                                                 {'id': kept.id, 'cipher': 'new file cipher'},
+                                                 {'id': kept.id, 'cipher': 'new file cipher', 'preview_cipher': 'new preview'},
                                                  # What the app sends back for a file the engine served with a null cipher.
                                                  {'id': empty.id, 'cipher': None}]
         body['vault_cipher']['profile'] = {'profile_picture_cipher': None}
@@ -129,8 +137,52 @@ class TestChangePasswordPayload(APITestCase):
         self.assertEqual(VaultNote.objects.get(id=self.note.id).cipher, 'new_note')
         self.assertEqual(set(PreKey.objects.filter(user=self.me).values_list('cipher', flat=True)), {V2_CIPHER})
         kept.refresh_from_db(); empty.refresh_from_db()
-        self.assertEqual((kept.cipher, kept.preview_cipher), ('new file cipher', 'old preview'), 'a preview not resent stays')
+        self.assertEqual((kept.cipher, kept.preview_cipher), ('new file cipher', 'new preview'))
         self.assertIsNone(empty.cipher)
+
+    def assert_untouched(self, trials=0):
+        user = User.objects.get(id='me')
+        self.assertTrue(user.check_password(TEST_PASSWORD_HASH))
+        self.assertEqual(user.password_trials, trials)
+        self.assertEqual(VaultNote.objects.get(id=self.note.id).cipher, 'old_note')
+        self.assertEqual(IdentityKey.objects.get(user=self.me).cipher, 'c')
+        self.assertEqual(AuthToken.objects.filter(user=self.me).count(), 1)
+
+    def test_a_vault_row_left_under_the_old_password_refuses_the_change_before_anything_is_written(self):
+        # The same rule the library applies to the keys: a row not re-encrypted would be unreadable for good.
+        file = File.objects.create(user=self.me, cipher='file cipher', preview_cipher='preview', name='f', is_folder=False)
+        picture = ProfilePicture.objects.create(cipher='c', self_cipher='own view')
+        User.objects.filter(id='me').update(profile_picture=picture)
+        cases = []
+        no_note = self.body(); no_note['vault_cipher']['notes_cipher'] = []
+        cases.append((no_note, 'note:%s' % self.note.id))
+        null_note = self.body(); null_note['vault_cipher']['notes_cipher'] = [{'id': self.note.id, 'cipher': None}]
+        cases.append((null_note, 'note:%s' % self.note.id))
+        twice = self.body(); twice['vault_cipher']['notes_cipher'] *= 2
+        cases.append((twice, 'note:%s:duplicate' % self.note.id))
+        no_file = self.body()
+        cases.append((no_file, 'file:%s' % file.id))
+        no_preview = self.body(); no_preview['vault_cipher']['files_cipher'] = [{'id': file.id, 'cipher': 'new'}]
+        cases.append((no_preview, 'file:%s:preview' % file.id))
+        null_file = self.body(); null_file['vault_cipher']['files_cipher'] = [{'id': file.id, 'cipher': None, 'preview_cipher': 'p'}]
+        cases.append((null_file, 'file:%s' % file.id))
+        no_picture = self.body(); no_picture['vault_cipher']['files_cipher'] = [{'id': file.id, 'cipher': 'new', 'preview_cipher': 'p'}]
+        cases.append((no_picture, 'profile_picture'))
+        for body, gap in cases:
+            response = self.client.post('/api/change-password/', body, format='json')
+            self.assertEqual((response.data['success'], response.data['reason']), (False, 'incomplete'), gap)
+            self.assertIn(gap, response.data['detail'], gap)
+        self.assert_untouched()
+        # The complete request goes through, with the wrong password still refused first by the library.
+        complete = self.body()
+        complete['vault_cipher']['files_cipher'] = [{'id': file.id, 'cipher': 'new', 'preview_cipher': 'p'}]
+        complete['vault_cipher']['profile'] = {'profile_picture_cipher': 'new own view'}
+        wrong = {**complete, 'keys': {**complete['keys'], 'current_pass': 'wrong'}}
+        self.assertEqual(self.client.post('/api/change-password/', wrong, format='json').data, {'success': False, 'reason': 'wrong_password'})
+        self.assert_untouched(trials=1)
+        self.assertEqual(self.client.post('/api/change-password/', complete, format='json').data, {'success': True})
+        file.refresh_from_db(); picture.refresh_from_db()
+        self.assertEqual((file.cipher, file.preview_cipher, picture.self_cipher), ('new', 'p', 'new own view'))
 
     def test_an_account_with_more_prekeys_than_one_upload_can_carry_still_changes_its_password(self):
         PreKey.objects.bulk_create([PreKey(key_id=k, public='pk', cipher='c', salt='s', user=self.me, used=True) for k in range(100, 1100)])
@@ -278,3 +330,46 @@ class TestIdentityMode(APITestCase):
         self.assertEqual(response.data['identityMode'], 'warn')
         from keys.protocol import stick_protocol
         self.assertEqual(stick_protocol.identity_mode, 'warn')
+
+
+class TestVaultWritesAfterPasswordChange(APITestCase):
+    """A Vault write that authenticated before a password change on another device must not land after it."""
+
+    def setUp(self):
+        self.me = make_user('me')
+        File.objects.create(user=self.me, name='Home', is_folder=True, folder_type='home')
+        self.note = VaultNote.objects.create(user=self.me, cipher='old')
+        self.token = AuthToken.objects.create(self.me)[0]
+        self.factory = APIRequestFactory()
+
+    def stale(self, view, path, body):
+        request = self.factory.post(path, body, format='json')
+        force_authenticate(request, user=self.me, token=self.token)
+        AuthToken.objects.filter(pk=self.token.pk).delete()   # the password change on another device ran
+        return view.as_view()(request)
+
+    def test_files_notes_and_note_updates_from_a_logged_out_device_are_refused(self):
+        file_body = {'files': [{'uri_key': 'u', 'cipher': 'old-password-cipher', 'file_size': 1, 'name': 'f', 'type': 't',
+                                'duration': 0, 'is_photo': False, 'created_at': 1}], 'folder_id': 'home'}
+        self.assertEqual(self.stale(UploadFiles, '/api/upload-files/', file_body).status_code, 401)
+        self.assertFalse(File.objects.filter(user=self.me, is_folder=False).exists())
+        self.token = AuthToken.objects.create(self.me)[0]
+        self.assertEqual(self.stale(CreateVaultNote, '/api/create-vault-note/', {'cipher': 'x'}).status_code, 401)
+        self.token = AuthToken.objects.create(self.me)[0]
+        self.assertEqual(self.stale(UpdateVaultNote, '/api/update-vault-note/', {'id': self.note.id, 'cipher': 'x'}).status_code, 401)
+        self.assertEqual(VaultNote.objects.get(id=self.note.id).cipher, 'old')
+        self.assertEqual(VaultNote.objects.filter(user=self.me).count(), 1)
+
+
+class TestChainFetchForSessionParticipants(APITestCase):
+    def test_two_participants_of_a_session_who_are_otherwise_strangers_can_fetch_the_chain_for_it(self):
+        me, peer, owner = make_user('me'), make_user('peer'), make_user('owner')
+        owner.connections.add(me, peer)
+        stick_id = str(Party.objects.create(user=owner).id) + '0'
+        login_as(self, me)
+        with override_settings(ENFORCE_BUNDLE_AUTH=True):
+            self.assertEqual(self.client.get('/api/fetch-ik-chain/?id=peer').status_code, 403)
+            self.assertEqual(self.client.get('/api/fetch-ik-chain/?id=peer&stick_id=%s' % stick_id).status_code, 200)
+            self.assertEqual(self.client.get('/api/fetch-ik-chain/?id=peer&stickId=%s' % stick_id).status_code, 200)
+            self.assertEqual(self.client.get('/api/fetch-pkb/?id=peer&stick_id=%s' % stick_id).status_code, 200, 'same rule as the bundle')
+            self.assertEqual(self.client.get('/api/fetch-ik-chain/?id=peer&stick_id=%s' % ('x' * 101)).status_code, 400)

@@ -7,7 +7,7 @@ from rest_framework.response import Response
 from knox.models import AuthToken
 
 from sticknet.settings import TESTING
-from users.models import User, Device, LimitedAccessToken
+from users.models import User, Device, LimitedAccessToken, NotAnAttempt
 from groups.models import Group
 from sticknet.permissions import LimitedAccessPermission
 from users.serializers import UserSerializer
@@ -15,7 +15,8 @@ from stick_protocol.models import DecryptionSenderKey, PendingKey
 from stick_protocol.stick_protocol import KeyIdConflict, InvalidKeyCipher, InvalidSenderKeyUpload, InvalidIdentityKeyChain
 from vault.models import File, VaultNote
 from firebase_admin import auth
-from keys.protocol import stick_protocol, audit_log, bundle_targets_denied, stick_id_request_denied
+from keys.protocol import stick_protocol, audit_log, bundle_targets_denied, stick_id_request_denied, \
+    locked_user_if_session_alive, vault_reencryption_gaps
 from keys.throttles import BundleThrottle
 from keys import validation
 
@@ -51,21 +52,6 @@ def find_user_for_login(data):
     auth_id = data['email'].lower()
     return auth_id, User.objects.get(email=auth_id)
 
-
-def locked_user_if_session_alive(request):
-    """
-    Lock the caller's user row for the current transaction and confirm the request's token still exists.
-
-    ChangePassword deletes the other devices' tokens while holding the same lock. A key upload that authenticated
-    just before a password change therefore either runs first, in which case the password change sees the new keys
-    and refuses an incomplete set, or waits for it and is refused here. Without this, keys encrypted under the old
-    password could land after the change and make the next login fail. Returns None when the token is gone.
-    """
-    user = User.objects.select_for_update().get(pk=request.user.pk)
-    token = getattr(request, 'auth', None)
-    if token is None or not AuthToken.objects.filter(pk=token.pk).exists():
-        return None
-    return user
 
 class UploadPreKeyBundle(APIView):
     permission_classes = [LimitedAccessPermission]
@@ -351,14 +337,16 @@ class FetchIdentityKeyChain(APIView):
     has not seen and wants to check that it descends from the key it trusts. Query parameters: `id` (the user),
     optional `key_id` (the chain ends at that key instead of the active one).
 
-    Authorisation is the bundle rule (`bundle_targets_denied`), shadow-first like the bundle fetches: the keys are
-    public, the rule only keeps strangers from mapping who rotated when.
+    Authorisation is the bundle rule (`bundle_targets_denied`), shadow-first like the bundle fetches, with the
+    same optional `stick_id` / `stickId`: two participants of a session who are neither connected nor in a common
+    group may fetch each other's bundle for that session, and must be able to fetch the chain for it as well. The
+    keys are public; the rule only keeps strangers from mapping who rotated when.
     """
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        user_id, key_id = validation.validate_identity_key_chain_request(request.GET)
-        if bundle_targets_denied(request, [user_id]) and settings.ENFORCE_BUNDLE_AUTH:
+        user_id, key_id, stick_id = validation.validate_identity_key_chain_request(request.GET)
+        if bundle_targets_denied(request, [user_id], stick_id) and settings.ENFORCE_BUNDLE_AUTH:
             return Response(status=status.HTTP_403_FORBIDDEN)
         data = {'user_id': user_id}
         if key_id is not None:
@@ -377,8 +365,10 @@ class UpgradeKeyCiphers(APIView):
     are untouched; this is not a password change.
 
     Runs under the account's password lockout: a wrong password counts like a failed login, and a blocked account
-    is refused before the library is called. `incomplete`, `wrong_format` and `salt_mismatch` are not password
-    failures and do not count. Keeps the `success` / `reason` shape of change-password.
+    is refused before the library is called. The library refuses `wrong_format` and `salt_mismatch` before it
+    looks at the password, so those neither count nor clear the counter; `incomplete` is decided after the
+    password was proven and clears it like any right password. Keeps the `success` / `reason` shape of
+    change-password.
     """
     permission_classes = [permissions.IsAuthenticated]
 
@@ -387,8 +377,11 @@ class UpgradeKeyCiphers(APIView):
 
         def verify(locked_user):
             result = stick_protocol.upgrade_key_ciphers(request.data, locked_user)
-            # Any outcome but a wrong password proves the password; the library's own answer is returned as is.
-            return None if (not result['success'] and result['reason'] == 'wrong_password') else result
+            if result['success'] or result['reason'] == 'incomplete':
+                return result  # the password was right
+            if result['reason'] == 'wrong_password':
+                return None
+            return NotAnAttempt(result)  # refused on shape, before the password was looked at
 
         outcome, block_time, result = request.user.password_attempt(verify)
         if outcome == 'blocked':
@@ -522,7 +515,13 @@ class ChangePassword(APIView):
     `blocked`, `wrong_password`, `incomplete`, `wrong_format` (a cipher in no known backup format, mixed formats,
     or a salt that is not 32 bytes) or `salt_mismatch` (a v2 set with more than one backup salt). The payload's
     shape is checked first (400); the keys may be in backup format v1 or v2, all in one (server library 1.4.0).
-    A Vault row the client names that no longer exists is skipped: there is nothing left to re-encrypt.
+
+    The Vault ciphers follow the same completeness rule as the keys (`vault_reencryption_gaps`): every live file
+    cipher, preview cipher, note and the profile picture's own-view cipher must be re-encrypted in the request, or
+    the change is refused as `incomplete` with the gaps named in `detail`, before the library is called. A row the
+    client names that no longer exists is skipped: there is nothing left to re-encrypt. The Vault writers take the
+    same row lock and check their token (`locked_user_if_session_alive`), so a write encrypted under the old
+    password cannot land between this check and the commit.
     """
     permission_classes = [permissions.IsAuthenticated]
 
@@ -535,6 +534,10 @@ class ChangePassword(APIView):
             remaining = user.password_block_remaining()
             if remaining:
                 return Response({'success': False, 'reason': 'blocked', 'block_time': remaining})
+            gaps = vault_reencryption_gaps(user, request.data['vault_cipher'])
+            if gaps:
+                audit_log.warning('change-password refused user=%s reason=incomplete vault=%r', user.id, gaps[:20])
+                return Response({'success': False, 'reason': 'incomplete', 'detail': gaps[:20]})
             result = stick_protocol.process_reencrypted_keys(request.data['keys'], user)
             if not result['success']:
                 reason = result.get('reason')

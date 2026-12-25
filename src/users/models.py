@@ -108,6 +108,17 @@ class EmailVerification(models.Model):
     block_time = models.DateTimeField(blank=True, null=True)
     timestamp = models.DateTimeField(auto_now_add=True)
 
+class NotAnAttempt:
+    """
+    Wraps the result of a `password_attempt` verifier for a request refused before the password was checked, so
+    the lockout counter is neither incremented (the caller proved nothing wrong) nor reset (the caller proved
+    nothing right). A well-shaped request a caller can fail on purpose must never clear the counter.
+    """
+
+    def __init__(self, result):
+        self.result = result
+
+
 class User(AbstractUser):
     id = models.CharField(primary_key=True, unique=True, max_length=1000)
     one_time_id = models.CharField(max_length=1000, blank=True, null=True)
@@ -222,10 +233,12 @@ class User(AbstractUser):
         or slip past the lockout: the block check, the verification and the counter update happen in one
         transaction against a freshly locked row.
 
-        `verify(locked_user)` returns a truthy result on success (it may be the data the endpoint goes on to use).
-        Returns `(outcome, block_time, result)` with outcome `blocked`, `ok` or `failed`; `block_time` is the
-        minutes left while blocked, the full block length when this failure locks the account, else 0. This
-        instance's counter fields are refreshed from the locked row.
+        `verify(locked_user)` returns a truthy result on success (it may be the data the endpoint goes on to use),
+        or `NotAnAttempt(result)` when the request was refused for a reason unrelated to the password, before the
+        password was looked at: then nothing is counted and nothing is reset. Returns `(outcome, block_time,
+        result)` with outcome `blocked`, `ok`, `failed` or `skipped`; `block_time` is the minutes left while
+        blocked, the full block length when this failure locks the account, else 0. This instance's counter fields
+        are refreshed from the locked row.
         """
         with transaction.atomic():
             locked = type(self).objects.select_for_update().get(pk=self.pk)
@@ -234,7 +247,9 @@ class User(AbstractUser):
                 outcome = ('blocked', remaining, None)
             else:
                 result = verify(locked)
-                if result:
+                if isinstance(result, NotAnAttempt):
+                    outcome = ('skipped', 0, result.result)
+                elif result:
                     locked.record_password_success()
                     outcome = ('ok', 0, result)
                 else:

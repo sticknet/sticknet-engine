@@ -292,9 +292,15 @@ def validate_upgrade_key_ciphers(data):
 
 
 def validate_identity_key_chain_request(params):
-    """Query parameters of the chain fetch: the user, and optionally the key the chain should end at."""
+    """
+    Query parameters of the chain fetch: the user, optionally the key the chain should end at, and optionally the
+    session the request is for (`stick_id` or `stickId`, as the bundle fetches take it), for the authorisation rule.
+    """
     user_id = params.get('id')
     if not isinstance(user_id, str) or not 0 < len(user_id) <= 100:
         _fail('id', 'expected a user id')
     key_id = params.get('key_id')
-    return user_id, None if key_id in (None, '') else _int(key_id, 'key_id', MAX_KEY_ID)
+    stick_id = params.get('stick_id', params.get('stickId'))
+    if stick_id is not None and not (isinstance(stick_id, str) and len(stick_id) <= 100):
+        _fail('stick_id', 'malformed')
+    return user_id, None if key_id in (None, '') else _int(key_id, 'key_id', MAX_KEY_ID), stick_id or None
