@@ -11,10 +11,12 @@ from groups.models import Group
 from sticknet.permissions import LimitedAccessPermission
 from users.serializers import UserSerializer
 from stick_protocol.models import DecryptionSenderKey, PendingKey
+from stick_protocol.stick_protocol import KeyIdConflict
 from vault.models import File, VaultNote
 from firebase_admin import auth
 from keys.protocol import stick_protocol, audit_log, bundle_targets_denied, stick_id_request_denied
 from keys.throttles import BundleThrottle
+from keys import validation
 
 
 def parse_bool(value, default=True):
@@ -56,6 +58,7 @@ class UploadPreKeyBundle(APIView):
     permission_classes = [LimitedAccessPermission]
 
     def post(self, request):
+        validation.object_body(request.data)
         if 'ethereum_address' in request.data and request.data['ethereum_address'] != None:
             auth_id = request.data['ethereum_address']
             user = User.objects.get(ethereum_address=auth_id)
@@ -65,6 +68,7 @@ class UploadPreKeyBundle(APIView):
         else:
             auth_id = request.data['email'].lower()
             user = User.objects.get(email=auth_id)
+        validation.validate_pre_key_bundle_upload(request.data)
         stick_protocol.process_pre_key_bundle(request.data, user)
         LimitedAccessToken.objects.get(auth_id=auth_id).delete()
         party = user.parties.get(individual=False)
@@ -88,6 +92,7 @@ class UploadPreKeys(APIView):
             user = locked_user_if_session_alive(request)
             if user is None:
                 return Response(status=status.HTTP_401_UNAUTHORIZED)
+            validation.validate_pre_keys_upload(request.data)
             stick_protocol.process_pre_keys(request.data, user)
         return Response(status=status.HTTP_200_OK)
 
@@ -131,11 +136,11 @@ class FetchPreKeyBundles(APIView):
 
     def post(self, request):
         # You can either provide in the request a list of `users_id` or just a `group_id`.
-        stick_id = request.data.get('stick_id')
+        stick_id = validation.object_body(request.data).get('stick_id')
         if "users_id" in request.data:
             # One PreKey is consumed per list entry while the response is keyed by user, so a repeated id would
             # drain that user's pool in a single, singly-throttled request.
-            users_id = list(dict.fromkeys(str(u) for u in request.data["users_id"]))
+            users_id = list(dict.fromkeys(validation.id_list_field(request.data, 'users_id')))
         else:
             group_id = request.data["group_id"]
             member = (request.user.groups.filter(id=group_id).exists()
@@ -221,7 +226,11 @@ class GetActiveStickId(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        validation.string_field(request.data, 'party_id', 100)
         response = stick_protocol.get_active_stick_id(request.data, request.user)
+        if not response.get('exists', True):
+            # No sticky session for this party yet (server library 1.3.1, audit S10): the client creates one first.
+            return Response(status=status.HTTP_404_NOT_FOUND)
         return Response(response)
 
 
@@ -233,6 +242,7 @@ class UploadSenderKey(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        validation.validate_sender_key_upload(request.data)
         stick_protocol.process_sender_key(request.data, request.user)
         return Response(status=status.HTTP_200_OK)
 
@@ -246,6 +256,7 @@ class UploadSenderKeys(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        validation.validate_sender_keys_upload(request.data, uploader_id=request.user.id)
         stick_protocol.process_sender_keys(request.data, request.user)
         return Response({"success": True})
 
@@ -257,6 +268,7 @@ class UploadStandardSenderKeys(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        validation.validate_standard_sender_keys_upload(request.data)
         stick_protocol.process_standard_sender_keys(request.data, request.user)
         return Response(status=status.HTTP_200_OK)
 
@@ -269,7 +281,11 @@ class UpdateActiveSPK(APIView):
             user = locked_user_if_session_alive(request)
             if user is None:
                 return Response(status=status.HTTP_401_UNAUTHORIZED)
-            stick_protocol.update_active_spk(request.data, user)
+            validation.validate_signed_pre_key(request.data)
+            try:
+                stick_protocol.update_active_spk(request.data, user)
+            except KeyIdConflict:
+                return Response({'detail': 'key id already in use'}, status=status.HTTP_409_CONFLICT)
         return Response(status=status.HTTP_200_OK)
 
 
@@ -281,7 +297,11 @@ class UpdateActiveIK(APIView):
             user = locked_user_if_session_alive(request)
             if user is None:
                 return Response(status=status.HTTP_401_UNAUTHORIZED)
-            stick_protocol.update_active_ik(request.data, user)
+            validation.validate_identity_key(request.data)
+            try:
+                stick_protocol.update_active_ik(request.data, user)
+            except KeyIdConflict:
+                return Response({'detail': 'key id already in use'}, status=status.HTTP_409_CONFLICT)
         return Response(status=status.HTTP_200_OK)
 
 
@@ -321,7 +341,7 @@ class Login(generics.GenericAPIView):
                                                              of_user=group.display_name.user, for_user=user).first()
                     if dsk:
                         DSKs.append(
-                            {'key': dsk.key, 'identity_key_id': dsk.identity_key.key_id, 'pre_key_id': dsk.pre_key.key_id,
+                            {'key': dsk.key, 'identity_key_id': dsk.identity_key.key_id, 'pre_key_id': dsk.pre_key.key_id if dsk.pre_key_id else None,
                              'sender_id': group.display_name.user.id, 'stick_id': group.display_name.stick_id})
                         DSKs_ids.append(dsk.id)
                 if group.cover and group.cover.user.id != user.id:
@@ -329,7 +349,7 @@ class Login(generics.GenericAPIView):
                                                              of_user=group.cover.user, for_user=user).first()
                     if dsk:
                         DSKs.append(
-                            {'key': dsk.key, 'identity_key_id': dsk.identity_key.key_id, 'pre_key_id': dsk.pre_key.key_id,
+                            {'key': dsk.key, 'identity_key_id': dsk.identity_key.key_id, 'pre_key_id': dsk.pre_key.key_id if dsk.pre_key_id else None,
                              'sender_id': group.cover.user.id, 'stick_id': group.cover.stick_id})
                         DSKs_ids.append(dsk.id)
             response['bundle']['DSKs'] = DSKs

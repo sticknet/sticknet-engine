@@ -1,6 +1,8 @@
 """
-Audit remediation, step 2: the server quick wins. Each test replays the request the client handlers actually send
-(snake-cased bodies, camel-cased query strings) and checks the negative or adversarial case the fix exists for.
+Access controls on the key endpoints and the account: the monotonic chain step, who may fetch whose PreKey bundles,
+the session-membership authorisation rule, key uploads after a password change, password lockouts and the
+ChangePassword flow. Each test replays the request the client handlers actually send (snake-cased bodies,
+camel-cased query strings) and checks the negative or adversarial case the protection exists for.
 """
 import datetime
 import secrets

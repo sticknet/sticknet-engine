@@ -45,65 +45,32 @@ def update_chain_step(request, stick_id=None):
 
 class AuthorizationContext:
     """
-    The authorisation rule for one request, evaluated for a set of targets with a bounded number of queries.
+    The authorisation rule for one request, evaluated for a set of targets.
 
-    Mirrors `StickProtocol.is_authorized_for` (self; connection either way; common group; pending group invitation
-    either way; both participants of the session named by `stick_id`; never when blocked by the target) and adds the
-    one relation the protocol library does not model: a pending connection request either way, because the app
-    fetches the other user's bundle right after sending a request and again while accepting one, before the
-    connection row exists.
-
-    Every relation query is filtered to the requested targets, so work scales with the targets, not with the
-    caller's group graph. The caller's own session check runs at most once; the session check of a target that no
-    other relation allows is the library's, one target at a time, which is the rare Party-only case.
+    The protocol library decides (`StickProtocol.is_authorized_for_many`: self; connection either way; common group;
+    pending group invitation either way; both participants of the session named by `stick_id`; never when blocked by
+    the target). The engine adds the one relation the library does not model: a pending connection request either
+    way, because the app fetches the other user's bundle right after sending a request and again while accepting
+    one, before the connection row exists. A target that blocked the caller is refused even with a pending request.
     """
 
     def __init__(self, user, target_ids, stick_id=None):
         self.user = user
-        self.stick_id = stick_id if isinstance(stick_id, str) and stick_id else None
-        self.targets = {str(t) for t in target_ids} - {str(user.id)}
-        self.allowed = set()
-        self.blocked_by = set()
-        self._caller_in_session = None
-        self._members = None
-        if not self.targets:
-            return
-        targets = self.targets
-        ids = lambda qs, field='id': map(str, qs.values_list(field, flat=True))
-        self.allowed.update(ids(user.connections.filter(id__in=targets)))
-        self.allowed.update(ids(User.objects.filter(id__in=targets, connections=user)))
-        self.allowed.update(ids(ConnectionRequest.objects.filter(from_user=user, to_user_id__in=targets), 'to_user_id'))
-        self.allowed.update(ids(ConnectionRequest.objects.filter(to_user=user, from_user_id__in=targets), 'from_user_id'))
-        my_groups = user.groups.values_list('id', flat=True)
-        my_invited = user.invited_groups.values_list('id', flat=True)
-        self.allowed.update(ids(User.objects.filter(id__in=targets, groups__in=my_groups).distinct()))
-        self.allowed.update(ids(User.objects.filter(id__in=targets, invited_groups__in=my_groups).distinct()))
-        self.allowed.update(ids(User.objects.filter(id__in=targets, groups__in=my_invited).distinct()))
-        self.blocked_by.update(ids(user.blocked_by.filter(id__in=targets)))
-
-    def caller_in_session(self):
-        if self._caller_in_session is None:
-            self._caller_in_session = stick_protocol.check_stick_id_authorization(self.user, self.stick_id)[0]
-        return self._caller_in_session
-
-    def member(self, member_id):
-        if self._members is None:
-            undecided = self.targets - self.allowed - self.blocked_by
-            self._members = User.objects.in_bulk(undecided) if undecided else {}
-        return self._members.get(member_id)
+        targets = {str(t) for t in target_ids}
+        stick_id = stick_id if isinstance(stick_id, str) and stick_id else None
+        self.allowed = stick_protocol.is_authorized_for_many(user, targets, stick_id)
+        pending = targets - self.allowed - {str(user.id)}
+        if pending:
+            blocked_by = set(map(str, user.blocked_by.filter(id__in=pending).values_list('id', flat=True)))
+            pending -= blocked_by
+        if pending:
+            requested = ConnectionRequest.objects.filter(from_user=user, to_user_id__in=pending).values_list('to_user_id', flat=True)
+            requesting = ConnectionRequest.objects.filter(to_user=user, from_user_id__in=pending).values_list('from_user_id', flat=True)
+            self.allowed |= set(map(str, requested)) | set(map(str, requesting))
 
     def authorized(self, member_id):
         member_id = str(member_id)
-        if member_id == str(self.user.id):
-            return True
-        if member_id in self.blocked_by:
-            return False
-        if member_id in self.allowed:
-            return True
-        if self.stick_id and self.caller_in_session():
-            member = self.member(member_id)
-            return member is not None and stick_protocol.check_stick_id_authorization(member, self.stick_id)[0]
-        return False
+        return member_id == str(self.user.id) or member_id in self.allowed
 
 
 def is_authorized_for(user, member_id, stick_id=None):
