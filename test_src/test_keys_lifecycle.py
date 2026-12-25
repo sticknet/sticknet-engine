@@ -1,6 +1,7 @@
 """
-Audit remediation, step 5: server library 1.3.1. The prune command, the low-severity findings S8 to S11 and the bulk
-authorisation helpers, exercised through the library as the engine installs it.
+The life cycle of stored keys and the shape of what reaches them: pruning of used PreKeys, identity and signed-prekey
+rotations (one active key, idempotent retries, conflicts), the bulk authorisation helpers, and request validation on
+the key endpoints, exercised through the server library as the engine installs it.
 """
 import base64
 import datetime
@@ -16,7 +17,7 @@ from stick_protocol.models import EncryptionSenderKey, DecryptionSenderKey, Iden
 from stick_protocol.stick_protocol import StickProtocol, KeyIdConflict
 from users.models import User, Device
 
-from .test_audit_step2 import make_user, login_as, TEST_PASSWORD_HASH, PARTY_ID, STICK_ID
+from .test_access_controls import make_user, login_as, TEST_PASSWORD_HASH, PARTY_ID, STICK_ID
 
 
 def days_ago(n):
@@ -339,7 +340,7 @@ class TestEngineEndpoints(APITestCase):
 
     def test_registration_salt_and_local_id_are_checked(self):
         from .test_keys_views import upload_pkb_body
-        from .test_audit_step2 import limited_access
+        from .test_access_controls import limited_access
         User.objects.create(username='newcomer', phone='+16501110000', phone_hash='h', finished_registration=False)
         limited_access(self, "+16501110000")
         body = dict(upload_pkb_body, phone='+16501110000')
