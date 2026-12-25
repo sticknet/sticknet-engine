@@ -115,7 +115,7 @@ class TestRotationsAndLows(APITestCase):
         self.user.save()
 
     def rotate_ik(self, key_id, public):
-        stick_protocol.update_active_ik({'id': key_id, 'public': public, 'cipher': 'c', 'salt': 's', 'timestamp': '2'}, self.user)
+        stick_protocol.update_active_ik({'id': key_id, 'public': public, 'cipher': CIPHER, 'salt': SALT, 'timestamp': '2'}, self.user)
 
     def active_ik_ids(self):
         return list(IdentityKey.objects.filter(user=self.user, active=True).values_list('key_id', flat=True))
@@ -126,7 +126,7 @@ class TestRotationsAndLows(APITestCase):
         self.rotate_ik(2, 'ik2')                # the client retried after a timeout
         self.assertEqual(IdentityKey.objects.filter(user=self.user, key_id=2).count(), 1)
         self.assertEqual(self.active_ik_ids(), [2])
-        stick_protocol.update_active_spk({'id': 2, 'public': 'spk2', 'signature': 'g', 'cipher': 'c', 'salt': 's', 'timestamp': '2'}, self.user)
+        stick_protocol.update_active_spk({'id': 2, 'public': 'spk2', 'signature': 'g', 'cipher': CIPHER, 'salt': SALT, 'timestamp': '2'}, self.user)
         self.assertEqual(list(SignedPreKey.objects.filter(user=self.user, active=True).values_list('key_id', flat=True)), [2])
 
     def test_a_late_retry_does_not_reinstate_a_superseded_key(self):
@@ -143,7 +143,7 @@ class TestRotationsAndLows(APITestCase):
         self.assertEqual(IdentityKey.objects.get(user=self.user, key_id=2).public, 'ik2')
         self.assertEqual(self.active_ik_ids(), [2])
         with self.assertRaises(KeyIdConflict):
-            stick_protocol.update_active_spk({'id': 1, 'public': 'other-spk1', 'signature': 'g', 'cipher': 'c', 'salt': 's', 'timestamp': '2'}, self.user)
+            stick_protocol.update_active_spk({'id': 1, 'public': 'other-spk1', 'signature': 'g', 'cipher': CIPHER, 'salt': SALT, 'timestamp': '2'}, self.user)
 
     def test_two_active_keys_are_healed_to_the_newest(self):
         # The state the old code could leave when a rotation was interrupted between create and deactivate.

@@ -7,19 +7,78 @@ views module (which itself imports serializers).
 import logging
 
 from django.conf import settings
+from knox.models import AuthToken
 from stick_protocol.stick_protocol import StickProtocol
 
 from users.models import User, Device
 from groups.models import Group
 from notifications.models import ConnectionRequest
+from vault.models import File, VaultNote
 
 SESSION_LIFE_CYCLE = 300
 
-stick_protocol = StickProtocol(User, Device, Group, SESSION_LIFE_CYCLE)
+stick_protocol = StickProtocol(User, Device, Group, SESSION_LIFE_CYCLE, identity_mode=settings.IDENTITY_MODE)
 
 # Decisions of the audit-remediation checks (chain step, bundle authorisation, throttle). In shadow mode this is the
 # only visible effect of a check; read it before flipping ENFORCE_BUNDLE_AUTH / ENFORCE_BUNDLE_THROTTLE.
 audit_log = logging.getLogger('sticknet.audit')
+
+
+def locked_user_if_session_alive(request):
+    """
+    Lock the caller's user row for the current transaction and confirm the request's token still exists.
+
+    ChangePassword deletes the other devices' tokens while holding the same lock. A write of password-protected
+    material (a key upload, a Vault file or note, a profile picture) that authenticated just before a password
+    change therefore either runs first, in which case the password change sees the new row and refuses an
+    incomplete set, or waits for it and is refused here. Without this, material encrypted under the old password
+    could land after the change and be unreadable for good. Returns None when the token is gone.
+    """
+    user = User.objects.select_for_update().get(pk=request.user.pk)
+    token = getattr(request, 'auth', None)
+    if token is None or not AuthToken.objects.filter(pk=token.pk).exists():
+        return None
+    return user
+
+
+def vault_reencryption_gaps(user, vault_cipher):
+    """
+    What a password change's `vault_cipher` fails to cover, as a list of `kind:id` strings; empty when complete.
+
+    The rule is the one the server library applies to the keys: every live row encrypted under the password must
+    be re-encrypted in the same request, or the change is refused, because a row left behind is unreadable under
+    the new password. Files and notes the client names that no longer exist are not gaps (nothing left to
+    re-encrypt); a file whose stored cipher is empty needs none; a stored preview needs its re-encrypted preview;
+    a note always has a cipher; the profile picture's own-view cipher counts when one is stored. An id listed
+    twice is ambiguous and a gap. To be called under the user's row lock, which the Vault writers take as well.
+    """
+    gaps = []
+
+    def index(entries, kind):
+        seen = {}
+        for entry in entries:
+            key = str(entry['id'])
+            if key in seen:
+                gaps.append('%s:%s:duplicate' % (kind, key))
+            seen[key] = entry
+        return seen
+
+    files = index(vault_cipher['files_cipher'], 'file')
+    for file_id, cipher, preview in File.objects.filter(user=user, is_folder=False).values_list('id', 'cipher', 'preview_cipher'):
+        entry = files.get(str(file_id))
+        if cipher and (entry is None or entry.get('cipher') is None):
+            gaps.append('file:%s' % file_id)
+        if preview and (entry is None or entry.get('preview_cipher') is None):
+            gaps.append('file:%s:preview' % file_id)
+    notes = index(vault_cipher['notes_cipher'], 'note')
+    for note_id in VaultNote.objects.filter(user=user).values_list('id', flat=True):
+        entry = notes.get(str(note_id))
+        if entry is None or entry.get('cipher') is None:
+            gaps.append('note:%s' % note_id)
+    picture = user.profile_picture
+    if picture is not None and picture.self_cipher and vault_cipher['profile'].get('profile_picture_cipher') is None:
+        gaps.append('profile_picture')
+    return gaps
 
 
 def update_chain_step(request, stick_id=None):

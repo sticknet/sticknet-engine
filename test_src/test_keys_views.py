@@ -414,23 +414,27 @@ class TestChangePassword(APITestCase):
         Device.objects.create(device_id='device_id', user=self.user, auth_token=self.auth_token[0])
 
     def test_change_password(self):
+        # Well-formed v1 material of the sizes the clients produce (64-byte ciphers, 32-byte salts), one per key.
+        cipher = lambda byte: base64.b64encode(bytes([byte]) * 64).decode()
+        key_salt = lambda byte: base64.b64encode(bytes([byte]) * 32).decode()
         body = {'keys': {'current_pass': TEST_PASSWORD_HASH, 'new_pass': 'new_pass',
-                         'new_salt': 'new_salt',
-                         'pre_keys': [{'id': 54, 'cipher': 'new_pk_cipher', 'salt': 'new_pk_salt'}],
-                         'signed_pre_keys': [{'id': 3, 'cipher': 'new_spk_cipher', 'salt': 'new_spk_salt'}],
-                         'identity_keys': [{'id': 1, 'cipher': 'new_ik_cipher', 'salt': 'new_ik_salt'}]},
+                         'new_salt': key_salt(0x10),
+                         'pre_keys': [{'id': 54, 'cipher': cipher(0x11), 'salt': key_salt(0x12)}],
+                         'signed_pre_keys': [{'id': 3, 'cipher': cipher(0x13), 'salt': key_salt(0x14)}],
+                         'identity_keys': [{'id': 1, 'cipher': cipher(0x15), 'salt': key_salt(0x16)}]},
                 'vault_cipher': {'files_cipher': [], 'notes_cipher': [], 'profile': {}},
                 'device_id': 'device_id'}
-        response = self.client.post('/api/change-password/', body)
+        response = self.client.post('/api/change-password/', body, format='json')
         updated_user = User.objects.get(id=self.user.id)
         self.assertEqual(response.data['success'], True)
         self.assertEqual(updated_user.check_password('new_pass'), True)
-        self.assertEqual(IdentityKey.objects.get(user=self.user, key_id=1).cipher, 'new_ik_cipher')
-        self.assertEqual(IdentityKey.objects.get(user=self.user, key_id=1).salt, 'new_ik_salt')
-        self.assertEqual(SignedPreKey.objects.get(user=self.user, key_id=3).cipher, 'new_spk_cipher')
-        self.assertEqual(SignedPreKey.objects.get(user=self.user, key_id=3).salt, 'new_spk_salt')
-        self.assertEqual(PreKey.objects.get(user=self.user, key_id=54).cipher, 'new_pk_cipher')
-        self.assertEqual(PreKey.objects.get(user=self.user, key_id=54).salt, 'new_pk_salt')
+        self.assertEqual(updated_user.password_salt, key_salt(0x10))
+        self.assertEqual(IdentityKey.objects.get(user=self.user, key_id=1).cipher, cipher(0x15))
+        self.assertEqual(IdentityKey.objects.get(user=self.user, key_id=1).salt, key_salt(0x16))
+        self.assertEqual(SignedPreKey.objects.get(user=self.user, key_id=3).cipher, cipher(0x13))
+        self.assertEqual(SignedPreKey.objects.get(user=self.user, key_id=3).salt, key_salt(0x14))
+        self.assertEqual(PreKey.objects.get(user=self.user, key_id=54).cipher, cipher(0x11))
+        self.assertEqual(PreKey.objects.get(user=self.user, key_id=54).salt, key_salt(0x12))
 
 
 pre_keys = [{'salt': 'mGhTzJnNI6OsVAs9hgb5cTw3wXjlt4y5vHo7KJytNfg=',

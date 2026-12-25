@@ -1,4 +1,5 @@
 from django.conf import settings
+from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from rest_framework import permissions, generics, status
 from rest_framework.views import APIView
@@ -6,17 +7,30 @@ from rest_framework.response import Response
 from knox.models import AuthToken
 
 from sticknet.settings import TESTING
-from users.models import User, Device, LimitedAccessToken
+from users.models import User, Device, LimitedAccessToken, NotAnAttempt
 from groups.models import Group
 from sticknet.permissions import LimitedAccessPermission
 from users.serializers import UserSerializer
 from stick_protocol.models import DecryptionSenderKey, PendingKey
-from stick_protocol.stick_protocol import KeyIdConflict
+from stick_protocol.stick_protocol import KeyIdConflict, InvalidKeyCipher, InvalidSenderKeyUpload, InvalidIdentityKeyChain
 from vault.models import File, VaultNote
 from firebase_admin import auth
-from keys.protocol import stick_protocol, audit_log, bundle_targets_denied, stick_id_request_denied
+from keys.protocol import stick_protocol, audit_log, bundle_targets_denied, stick_id_request_denied, \
+    locked_user_if_session_alive, vault_reencryption_gaps
 from keys.throttles import BundleThrottle
 from keys import validation
+
+
+# What the server library refuses about a request after the shape checks passed: key material in no known backup
+# format, a standard sender key that does not name its recipient's identity key consistently, an identity key chained
+# wrongly, or a row the request names that does not exist (a sticky sender key naming an identity key the recipient
+# never had). All of them are the client's error: answered 400, nothing stored.
+LIBRARY_CLIENT_ERRORS = (InvalidKeyCipher, InvalidSenderKeyUpload, InvalidIdentityKeyChain, ObjectDoesNotExist)
+
+
+def library_refused(error):
+    audit_log.warning('library refused %s: %s', type(error).__name__, error)
+    return Response({'detail': str(error) or type(error).__name__}, status=status.HTTP_400_BAD_REQUEST)
 
 
 def parse_bool(value, default=True):
@@ -39,21 +53,6 @@ def find_user_for_login(data):
     return auth_id, User.objects.get(email=auth_id)
 
 
-def locked_user_if_session_alive(request):
-    """
-    Lock the caller's user row for the current transaction and confirm the request's token still exists.
-
-    ChangePassword deletes the other devices' tokens while holding the same lock. A key upload that authenticated
-    just before a password change therefore either runs first, in which case the password change sees the new keys
-    and refuses an incomplete set, or waits for it and is refused here. Without this, keys encrypted under the old
-    password could land after the change and make the next login fail. Returns None when the token is gone.
-    """
-    user = User.objects.select_for_update().get(pk=request.user.pk)
-    token = getattr(request, 'auth', None)
-    if token is None or not AuthToken.objects.filter(pk=token.pk).exists():
-        return None
-    return user
-
 class UploadPreKeyBundle(APIView):
     permission_classes = [LimitedAccessPermission]
 
@@ -69,7 +68,10 @@ class UploadPreKeyBundle(APIView):
             auth_id = request.data['email'].lower()
             user = User.objects.get(email=auth_id)
         validation.validate_pre_key_bundle_upload(request.data)
-        stick_protocol.process_pre_key_bundle(request.data, user)
+        try:
+            stick_protocol.process_pre_key_bundle(request.data, user)
+        except LIBRARY_CLIENT_ERRORS as error:
+            return library_refused(error)
         LimitedAccessToken.objects.get(auth_id=auth_id).delete()
         party = user.parties.get(individual=False)
         self_party = user.parties.get(individual=True)
@@ -93,7 +95,10 @@ class UploadPreKeys(APIView):
             if user is None:
                 return Response(status=status.HTTP_401_UNAUTHORIZED)
             validation.validate_pre_keys_upload(request.data)
-            stick_protocol.process_pre_keys(request.data, user)
+            try:
+                stick_protocol.process_pre_keys(request.data, user)
+            except LIBRARY_CLIENT_ERRORS as error:
+                return library_refused(error)
         return Response(status=status.HTTP_200_OK)
 
 
@@ -195,7 +200,9 @@ class FetchStandardSenderKeys(APIView):
         response = stick_protocol.get_standard_sender_keys(request.data, request.user, group)
         if not response['authorized']:
             return Response(status=status.HTTP_401_UNAUTHORIZED)
-        return Response({'sender_keys': response['sender_keys']})
+        # `identity_key_ids` (server library 1.4.0): per one-time id, the recipient's identity key the sender sealed
+        # the key to, or null when the uploader did not say. Clients on 1.3.0 read `sender_keys` only.
+        return Response({'sender_keys': response['sender_keys'], 'identity_key_ids': response['identity_key_ids']})
 
 
 class FetchUploadedSenderKeys(APIView):
@@ -243,7 +250,10 @@ class UploadSenderKey(APIView):
 
     def post(self, request):
         validation.validate_sender_key_upload(request.data)
-        stick_protocol.process_sender_key(request.data, request.user)
+        try:
+            stick_protocol.process_sender_key(request.data, request.user)
+        except LIBRARY_CLIENT_ERRORS as error:
+            return library_refused(error)
         return Response(status=status.HTTP_200_OK)
 
 
@@ -257,7 +267,10 @@ class UploadSenderKeys(APIView):
 
     def post(self, request):
         validation.validate_sender_keys_upload(request.data, uploader_id=request.user.id)
-        stick_protocol.process_sender_keys(request.data, request.user)
+        try:
+            stick_protocol.process_sender_keys(request.data, request.user)
+        except LIBRARY_CLIENT_ERRORS as error:
+            return library_refused(error)
         return Response({"success": True})
 
 
@@ -269,7 +282,10 @@ class UploadStandardSenderKeys(APIView):
 
     def post(self, request):
         validation.validate_standard_sender_keys_upload(request.data)
-        stick_protocol.process_standard_sender_keys(request.data, request.user)
+        try:
+            stick_protocol.process_standard_sender_keys(request.data, request.user)
+        except LIBRARY_CLIENT_ERRORS as error:
+            return library_refused(error)
         return Response(status=status.HTTP_200_OK)
 
 
@@ -281,15 +297,23 @@ class UpdateActiveSPK(APIView):
             user = locked_user_if_session_alive(request)
             if user is None:
                 return Response(status=status.HTTP_401_UNAUTHORIZED)
-            validation.validate_signed_pre_key(request.data)
+            validation.validate_signed_pre_key(request.data, 'body')
             try:
                 stick_protocol.update_active_spk(request.data, user)
             except KeyIdConflict:
                 return Response({'detail': 'key id already in use'}, status=status.HTTP_409_CONFLICT)
+            except LIBRARY_CLIENT_ERRORS as error:
+                return library_refused(error)
         return Response(status=status.HTTP_200_OK)
 
 
 class UpdateActiveIK(APIView):
+    """
+    Rotate the identity key. Since server library 1.4.0 the upload may embed `signed_pre_key`, activated together
+    with the identity key in one transaction, and chain the new key to the one it replaces with `prev_key_id` and
+    `signature` (IDENTITY_CHAIN.md). A bare upload, as the current app sends it, behaves as before. 409 when the key
+    id is already taken by other material, 400 when the chain or the key material is malformed.
+    """
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
@@ -302,7 +326,72 @@ class UpdateActiveIK(APIView):
                 stick_protocol.update_active_ik(request.data, user)
             except KeyIdConflict:
                 return Response({'detail': 'key id already in use'}, status=status.HTTP_409_CONFLICT)
+            except LIBRARY_CLIENT_ERRORS as error:
+                return library_refused(error)
         return Response(status=status.HTTP_200_OK)
+
+
+class FetchIdentityKeyChain(APIView):
+    """
+    The identity key chain of a user (server library 1.4.0, IDENTITY_CHAIN.md), for a receiver that meets a key it
+    has not seen and wants to check that it descends from the key it trusts. Query parameters: `id` (the user),
+    optional `key_id` (the chain ends at that key instead of the active one).
+
+    Authorisation is the bundle rule (`bundle_targets_denied`), shadow-first like the bundle fetches, with the
+    same optional `stick_id` / `stickId`: two participants of a session who are neither connected nor in a common
+    group may fetch each other's bundle for that session, and must be able to fetch the chain for it as well. The
+    keys are public; the rule only keeps strangers from mapping who rotated when.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        user_id, key_id, stick_id = validation.validate_identity_key_chain_request(request.GET)
+        if bundle_targets_denied(request, [user_id], stick_id) and settings.ENFORCE_BUNDLE_AUTH:
+            return Response(status=status.HTTP_403_FORBIDDEN)
+        data = {'user_id': user_id}
+        if key_id is not None:
+            data['key_id'] = key_id
+        result = stick_protocol.fetch_identity_key_chain(data)
+        if not result.get('exists', True):
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        return Response(result)
+
+
+class UpgradeKeyCiphers(APIView):
+    """
+    Move the account's stored private-key ciphers to backup format v2 (server library 1.4.0, KEY_BACKUP.md): the
+    client logged in, found v1 rows, derived the account's backup key, re-encrypted the full set the login
+    returned and submits it with the login password hash. The password, its salt and the other devices' sessions
+    are untouched; this is not a password change.
+
+    Runs under the account's password lockout: a wrong password counts like a failed login, and a blocked account
+    is refused before the library is called. The library refuses `wrong_format` and `salt_mismatch` before it
+    looks at the password, so those neither count nor clear the counter; `incomplete` is decided after the
+    password was proven and clears it like any right password. Keeps the `success` / `reason` shape of
+    change-password.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        validation.validate_upgrade_key_ciphers(request.data)
+
+        def verify(locked_user):
+            result = stick_protocol.upgrade_key_ciphers(request.data, locked_user)
+            if result['success'] or result['reason'] == 'incomplete':
+                return result  # the password was right
+            if result['reason'] == 'wrong_password':
+                return None
+            return NotAnAttempt(result)  # refused on shape, before the password was looked at
+
+        outcome, block_time, result = request.user.password_attempt(verify)
+        if outcome == 'blocked':
+            return Response({'success': False, 'reason': 'blocked', 'block_time': block_time})
+        if outcome == 'failed':
+            audit_log.warning('upgrade-key-ciphers refused user=%s reason=wrong_password', request.user.id)
+            return Response({'success': False, 'reason': 'wrong_password', 'block_time': block_time})
+        if not result['success']:
+            audit_log.warning('upgrade-key-ciphers refused user=%s reason=%s', request.user.id, result['reason'])
+        return Response(result)
 
 
 class Login(generics.GenericAPIView):
@@ -423,11 +512,21 @@ class ChangePassword(APIView):
     that left keys under the old password, which made the next login fail for every device.
 
     Failure keeps the 200 / `success: false` shape the current app renders, with a `reason` the new app can show:
-    `blocked`, `wrong_password` or `incomplete`.
+    `blocked`, `wrong_password`, `incomplete`, `wrong_format` (a cipher in no known backup format, mixed formats,
+    or a salt that is not 32 bytes) or `salt_mismatch` (a v2 set with more than one backup salt). The payload's
+    shape is checked first (400); the keys may be in backup format v1 or v2, all in one (server library 1.4.0).
+
+    The Vault ciphers follow the same completeness rule as the keys (`vault_reencryption_gaps`): every live file
+    cipher, preview cipher, note and the profile picture's own-view cipher must be re-encrypted in the request, or
+    the change is refused as `incomplete` with the gaps named in `detail`, before the library is called. A row the
+    client names that no longer exists is skipped: there is nothing left to re-encrypt. The Vault writers take the
+    same row lock and check their token (`locked_user_if_session_alive`), so a write encrypted under the old
+    password cannot land between this check and the commit.
     """
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        validation.validate_change_password(request.data)
         with transaction.atomic():
             # The row lock serialises this with the key uploads (see locked_user_if_session_alive) and with the
             # other password checks of the account.
@@ -435,6 +534,10 @@ class ChangePassword(APIView):
             remaining = user.password_block_remaining()
             if remaining:
                 return Response({'success': False, 'reason': 'blocked', 'block_time': remaining})
+            gaps = vault_reencryption_gaps(user, request.data['vault_cipher'])
+            if gaps:
+                audit_log.warning('change-password refused user=%s reason=incomplete vault=%r', user.id, gaps[:20])
+                return Response({'success': False, 'reason': 'incomplete', 'detail': gaps[:20]})
             result = stick_protocol.process_reencrypted_keys(request.data['keys'], user)
             if not result['success']:
                 reason = result.get('reason')
@@ -444,16 +547,25 @@ class ChangePassword(APIView):
                 return Response({'success': False, 'reason': reason})
             vault_cipher = request.data['vault_cipher']
             for entry in vault_cipher['files_cipher']:
-                file = File.objects.get(id=entry['id'], user=user)
-                file.cipher = entry['cipher']
-                if 'preview_cipher' in entry:
+                file = File.objects.filter(id=entry['id'], user=user).first()
+                if file is None:
+                    audit_log.info('change-password: file %r of user %s is gone, skipped', entry['id'], user.id)
+                    continue
+                # A null cipher is a file whose column was empty when the app fetched it: nothing to replace.
+                if entry.get('cipher') is not None:
+                    file.cipher = entry['cipher']
+                if entry.get('preview_cipher') is not None:
                     file.preview_cipher = entry['preview_cipher']
-                file.save()
+                file.save(update_fields=['cipher', 'preview_cipher'])
             for entry in vault_cipher['notes_cipher']:
-                note = VaultNote.objects.get(id=entry['id'], user=user)
-                note.cipher = entry['cipher']
-                note.save()
-            if 'profile_picture_cipher' in vault_cipher['profile']:
+                note = VaultNote.objects.filter(id=entry['id'], user=user).first()
+                if note is None:
+                    audit_log.info('change-password: note %r of user %s is gone, skipped', entry['id'], user.id)
+                    continue
+                if entry.get('cipher') is not None:
+                    note.cipher = entry['cipher']
+                note.save(update_fields=['cipher'])
+            if vault_cipher['profile'].get('profile_picture_cipher') is not None:
                 user.profile_picture.self_cipher = vault_cipher['profile']['profile_picture_cipher']
                 user.profile_picture.save()
             device = Device.objects.get(device_id=request.data['device_id'], user=user)

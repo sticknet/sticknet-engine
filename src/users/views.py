@@ -1,6 +1,7 @@
 import random, re, names, json
 from random import randrange
 
+from django.db import transaction
 from django.db.models import Q
 from django.template.loader import render_to_string
 from django.utils.html import strip_tags
@@ -24,6 +25,7 @@ from .models import ProfilePicture, User, ProfileCover, LimitedAccessToken, Devi
 from photos.models import Image
 from vault.models import File
 from stick_protocol.models import PreKey
+from keys.protocol import locked_user_if_session_alive
 from photos.pagination import DynamicPagination
 from groups.models import Cipher
 from notifications.models import ConnectionRequest
@@ -51,6 +53,14 @@ class UserViewSet(viewsets.GenericViewSet, mixins.UpdateModelMixin):
     def get_queryset(self):
         return User.objects.filter(id=self.request.user.id)
 
+    def update(self, request, *args, **kwargs):
+        # The profile update may store a profile picture whose own-view cipher is encrypted under the account
+        # password: same lock and token check as the Vault writers, so it cannot land inside a password change.
+        with transaction.atomic():
+            if locked_user_if_session_alive(request) is None:
+                return Response(status=status.HTTP_401_UNAUTHORIZED)
+            return super().update(request, *args, **kwargs)
+
 
 class ProfilePictureViewSet(viewsets.GenericViewSet, mixins.DestroyModelMixin, mixins.CreateModelMixin):
     permission_classes = [permissions.IsAuthenticated]
@@ -58,6 +68,12 @@ class ProfilePictureViewSet(viewsets.GenericViewSet, mixins.DestroyModelMixin, m
 
     def get_queryset(self):
         return ProfilePicture.objects.filter(user__id=self.request.user.id)
+
+    def create(self, request, *args, **kwargs):
+        with transaction.atomic():  # see UserViewSet.update
+            if locked_user_if_session_alive(request) is None:
+                return Response(status=status.HTTP_401_UNAUTHORIZED)
+            return super().create(request, *args, **kwargs)
 
 
 class ProfileCoverViewSet(viewsets.GenericViewSet, mixins.DestroyModelMixin, mixins.CreateModelMixin):
@@ -305,7 +321,9 @@ class GetAppSettings(APIView):
     def get(self, request):
         appSettings = AppSettings.objects.get(id=1)
         return Response({'minViableIOSVersion': appSettings.minViableIOSVersion,
-                         'minViableAndroidVersion': appSettings.minViableAndroidVersion})
+                         'minViableAndroidVersion': appSettings.minViableAndroidVersion,
+                         # Read by the app at start-up alongside the version floor; see settings.IDENTITY_MODE.
+                         'identityMode': settings.IDENTITY_MODE})
 
 
 class TestEndPoint(APIView):

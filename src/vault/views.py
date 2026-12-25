@@ -1,3 +1,4 @@
+from django.db import transaction
 from rest_framework import permissions, generics, viewsets, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -10,6 +11,7 @@ else:
     from mock_custom_storages import S3
 from django.db.models import F, Func
 from photos.pagination import DynamicPagination
+from keys.protocol import locked_user_if_session_alive
 
 
 class FileViewSet(viewsets.ModelViewSet):
@@ -44,17 +46,29 @@ def trim_file_name(input_string):
     return trimmed_string
 
 class UploadFiles(APIView):
+    """
+    Stores Vault files. The ciphers are encrypted under the account password, so the upload runs under the user's
+    row lock with its token checked (`locked_user_if_session_alive`): it either precedes a concurrent password
+    change, which then has to re-encrypt these rows too, or follows it and is refused, never lands in between.
+    """
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        with transaction.atomic():
+            user = locked_user_if_session_alive(request)
+            if user is None:
+                return Response(status=status.HTTP_401_UNAUTHORIZED)
+            return self.store(request, user)
+
+    def store(self, request, user):
         files = request.data['files']
         folder_id = request.data['folder_id']
         if 'is_camera_uploads' in request.data and request.data['is_camera_uploads']:
-            folder = File.objects.get(user=request.user, folder_type='camera_uploads', name='Camera Uploads')
+            folder = File.objects.get(user=user, folder_type='camera_uploads', name='Camera Uploads')
         elif folder_id == 'home':
-            folder = File.objects.get(user=request.user, folder_type='home')
+            folder = File.objects.get(user=user, folder_type='home')
         else:
-            folder = File.objects.get(user=request.user, id=folder_id)
+            folder = File.objects.get(user=user, id=folder_id)
         filesList = []
         album = None
         for i in range(len(files)):
@@ -70,7 +84,7 @@ class UploadFiles(APIView):
                                              album=album,
                                              is_photo=file['is_photo'],
                                              created_at=file['created_at'],
-                                             user=request.user)
+                                             user=user)
             if 'preview_uri_key' in file:
                 fileObject.preview_uri_key = file['preview_uri_key']
                 fileObject.preview_cipher = file['preview_cipher']
@@ -98,10 +112,10 @@ class UploadFiles(APIView):
                 item['width'] = file['width']
                 item['height'] = file['height']
             filesList.append(item)
-            request.user.vault_storage += file['file_size']
+            user.vault_storage += file['file_size']
             if 'preview_uri_key' in file:
-                request.user.vault_storage += file['preview_file_size']
-        request.user.save()
+                user.vault_storage += file['preview_file_size']
+        user.save(update_fields=['vault_storage'])
         return Response(filesList)
 
 
@@ -224,9 +238,13 @@ class CreateVaultNote(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        if VaultNote.objects.filter(user=request.user).count() >= 50 and request.user.subscription == 'basic':
-            return Response({'limit_reached': True})
-        note = VaultNote.objects.create(user=request.user, cipher=request.data['cipher'])
+        with transaction.atomic():
+            user = locked_user_if_session_alive(request)  # see UploadFiles
+            if user is None:
+                return Response(status=status.HTTP_401_UNAUTHORIZED)
+            if VaultNote.objects.filter(user=user).count() >= 50 and user.subscription == 'basic':
+                return Response({'limit_reached': True})
+            note = VaultNote.objects.create(user=user, cipher=request.data['cipher'])
         return Response({'id': note.id, 'timestamp': note.timestamp})
 
 
@@ -234,9 +252,13 @@ class UpdateVaultNote(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        note = VaultNote.objects.get(user=request.user, id=request.data['id'])
-        note.cipher = request.data['cipher']
-        note.save()
+        with transaction.atomic():
+            user = locked_user_if_session_alive(request)  # see UploadFiles
+            if user is None:
+                return Response(status=status.HTTP_401_UNAUTHORIZED)
+            note = VaultNote.objects.get(user=user, id=request.data['id'])
+            note.cipher = request.data['cipher']
+            note.save(update_fields=['cipher'])
         return Response(status=status.HTTP_200_OK)
 
 
