@@ -305,7 +305,9 @@ class GetAppSettings(APIView):
     def get(self, request):
         appSettings = AppSettings.objects.get(id=1)
         return Response({'minViableIOSVersion': appSettings.minViableIOSVersion,
-                         'minViableAndroidVersion': appSettings.minViableAndroidVersion})
+                         'minViableAndroidVersion': appSettings.minViableAndroidVersion,
+                         # Read by the app at start-up alongside the version floor; see settings.IDENTITY_MODE.
+                         'identityMode': settings.IDENTITY_MODE})
 
 
 class TestEndPoint(APIView):

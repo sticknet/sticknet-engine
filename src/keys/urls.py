@@ -3,7 +3,8 @@ from django.urls import re_path
 from .views import UploadPreKeyBundle, FetchPreKeyBundle, UploadSenderKey, FetchSenderKey, FetchStandardSenderKeys, \
     Login, WebLogin, FetchOneTimeId, \
     FetchUploadedSenderKeys, FetchPreKeyBundles, UploadSenderKeys, UploadStandardSenderKeys, UploadPreKeys, \
-    GetActiveStickId, UpdateActiveSPK, UpdateActiveIK, ChangePassword, FetchPendingKeys
+    GetActiveStickId, UpdateActiveSPK, UpdateActiveIK, ChangePassword, FetchPendingKeys, UpgradeKeyCiphers, \
+    FetchIdentityKeyChain
 
 app_name = 'keys'
 urlpatterns = [
@@ -25,4 +26,6 @@ urlpatterns = [
     re_path(r'^update-active-ik/$', UpdateActiveIK.as_view(), name='update_active_ik'),
     re_path(r'^change-password/$', ChangePassword.as_view(), name='change_password'),
     re_path(r'^fetch-pending-keys/$', FetchPendingKeys.as_view(), name='fetch_pending_keys'),
+    re_path(r'^upgrade-key-ciphers/$', UpgradeKeyCiphers.as_view(), name='upgrade_key_ciphers'),
+    re_path(r'^fetch-ik-chain/$', FetchIdentityKeyChain.as_view(), name='fetch_ik_chain'),
 ]

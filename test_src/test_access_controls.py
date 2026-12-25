@@ -4,6 +4,7 @@ the session-membership authorisation rule, key uploads after a password change, 
 ChangePassword flow. Each test replays the request the client handlers actually send (snake-cased bodies,
 camel-cased query strings) and checks the negative or adversarial case the protection exists for.
 """
+import base64
 import datetime
 import secrets
 
@@ -27,7 +28,9 @@ from vault.models import VaultNote
 
 # The client sends an Argon2 hash of the password; the server only compares it. Any string works as a fixture.
 TEST_PASSWORD_HASH = 'test-fixture-not-a-real-credential'
-NEW_SALT = 'test-fixture-salt-after-change'
+NEW_SALT = base64.b64encode(b'fixture-salt-after-the-change-32').decode()   # 32 bytes, as the clients send it
+NEW_CIPHER = base64.b64encode(bytes([0x6e]) * 64).decode()                     # a well-formed v1 cipher
+NEW_KEY_SALT = base64.b64encode(bytes([0x6f]) * 32).decode()
 PARTY_ID = '5a71cdda-77d0-40ab-b232-289888062562'
 STICK_ID = PARTY_ID + '0'
 
@@ -352,9 +355,9 @@ class TestChangePassword(APITestCase):
 
     def body(self, pre_ids=(1, 2), current=TEST_PASSWORD_HASH):
         return {'keys': {'current_pass': current, 'new_pass': 'new_pass', 'new_salt': NEW_SALT,
-                         'pre_keys': [{'id': i, 'cipher': 'new', 'salt': 'n'} for i in pre_ids],
-                         'signed_pre_keys': [{'id': 1, 'cipher': 'new', 'salt': 'n'}],
-                         'identity_keys': [{'id': 1, 'cipher': 'new', 'salt': 'n'}]},
+                         'pre_keys': [{'id': i, 'cipher': NEW_CIPHER, 'salt': NEW_KEY_SALT} for i in pre_ids],
+                         'signed_pre_keys': [{'id': 1, 'cipher': NEW_CIPHER, 'salt': NEW_KEY_SALT}],
+                         'identity_keys': [{'id': 1, 'cipher': NEW_CIPHER, 'salt': NEW_KEY_SALT}]},
                 'vault_cipher': {'files_cipher': [], 'notes_cipher': [{'id': self.note.id, 'cipher': 'new_note'}],
                                  'profile': {}},
                 'device_id': 'd1'}
@@ -367,34 +370,34 @@ class TestChangePassword(APITestCase):
 
     def test_incomplete_key_set_is_refused_and_writes_nothing(self):
         # PreKey 2 was generated on another device after this one logged in; it is missing from the submission.
-        response = self.client.post('/api/change-password/', self.body(pre_ids=(1,)))
+        response = self.client.post('/api/change-password/', self.body(pre_ids=(1,)), format='json')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data, {'success': False, 'reason': 'incomplete'})
         self.assert_nothing_changed()
 
     def test_wrong_password_is_refused_first_and_counted(self):
-        response = self.client.post('/api/change-password/', self.body(current='wrong'))
+        response = self.client.post('/api/change-password/', self.body(current='wrong'), format='json')
         self.assertEqual(response.data, {'success': False, 'reason': 'wrong_password'})
         self.assert_nothing_changed()
         self.assertEqual(User.objects.get(id='me').password_trials, 1)
 
     def test_blocked_account_is_refused(self):
         User.objects.filter(id='me').update(password_trials=15, password_block_time=timezone.now())
-        response = self.client.post('/api/change-password/', self.body())
+        response = self.client.post('/api/change-password/', self.body(), format='json')
         self.assertEqual(response.data['success'], False)
         self.assertEqual(response.data['reason'], 'blocked')
         self.assert_nothing_changed()
 
     def test_complete_submission_changes_everything_and_logs_other_devices_out(self):
-        response = self.client.post('/api/change-password/', self.body())
+        response = self.client.post('/api/change-password/', self.body(), format='json')
         self.assertEqual(response.data, {'success': True})
         user = User.objects.get(id='me')
         self.assertTrue(user.check_password('new_pass'))
         self.assertEqual(user.password_salt, NEW_SALT)
         self.assertEqual(VaultNote.objects.get(id=self.note.id).cipher, 'new_note')
-        self.assertEqual(set(PreKey.objects.filter(user=user).values_list('cipher', flat=True)), {'new'})
-        self.assertEqual(IdentityKey.objects.get(user=user).cipher, 'new')
-        self.assertEqual(SignedPreKey.objects.get(user=user).cipher, 'new')
+        self.assertEqual(set(PreKey.objects.filter(user=user).values_list('cipher', flat=True)), {NEW_CIPHER})
+        self.assertEqual(IdentityKey.objects.get(user=user).cipher, NEW_CIPHER)
+        self.assertEqual(SignedPreKey.objects.get(user=user).cipher, NEW_CIPHER)
         remaining = AuthToken.objects.filter(user=user)
         self.assertEqual(remaining.count(), 1)
         self.assertEqual(remaining.first().token_key, self.auth_token[0].token_key)

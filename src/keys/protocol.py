@@ -15,7 +15,7 @@ from notifications.models import ConnectionRequest
 
 SESSION_LIFE_CYCLE = 300
 
-stick_protocol = StickProtocol(User, Device, Group, SESSION_LIFE_CYCLE)
+stick_protocol = StickProtocol(User, Device, Group, SESSION_LIFE_CYCLE, identity_mode=settings.IDENTITY_MODE)
 
 # Decisions of the audit-remediation checks (chain step, bundle authorisation, throttle). In shadow mode this is the
 # only visible effect of a check; read it before flipping ENFORCE_BUNDLE_AUTH / ENFORCE_BUNDLE_THROTTLE.

@@ -214,6 +214,12 @@ REST_FRAMEWORK['DEFAULT_THROTTLE_RATES'] = {'bundle': BUNDLE_THROTTLE_RATE}
 PASSWORD_MAX_ATTEMPTS = 15
 PASSWORD_BLOCK_MINUTES = 10
 
+# What the clients do when a contact's identity key changes without a valid chain from the key they trust (server
+# library 1.4.0, IDENTITY_CHAIN.md): "off" accepts silently, "warn" shows the change and keeps sending, "enforce"
+# refuses to send until the user accepts. Served in the login bundle and by get-app-settings; flipping it is a config
+# change, not an app release. The release ships with "warn"; "enforce" once the new app is the one most users run.
+IDENTITY_MODE = os.environ.get('IDENTITY_MODE', 'warn')
+
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,

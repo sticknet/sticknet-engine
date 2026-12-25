@@ -9,17 +9,24 @@ import binascii
 import re
 
 from rest_framework.exceptions import ValidationError
+from stick_protocol.stick_protocol import key_cipher_format, is_key_salt
 
 BASE64 = re.compile(r'[A-Za-z0-9+/]+={0,2}\Z')
 DIGITS = re.compile(r'[0-9]{1,10}\Z')
 TIMESTAMP = re.compile(r'[0-9]{1,20}\Z')
-# Byte sizes the clients produce (Android `pbEncrypt`, iOS `pbEncrypt`, both 1.3.0): a Curve25519 public key with
-# its type byte, an Ed25519-style signature, a 32-byte Argon2 salt, and a 16-byte IV followed by a 32-byte private
-# key padded to 48 bytes for the cipher. The password salt is 32 random bytes as well.
+# Byte sizes the clients produce (Android `pbEncrypt`, iOS `pbEncrypt`): a Curve25519 public key with its type
+# byte, an Ed25519-style signature, a 32-byte salt (per key in backup format v1, the account's backup salt in v2).
+# A key cipher is 64 bytes in format v1 (IV and the padded private key) or 62 in v2 (marker, parameter set, nonce,
+# sealed key and tag); the server library tells them apart (`key_cipher_format`, KEY_BACKUP.md) and this module
+# accepts exactly what it accepts. The password salt is 32 random bytes as well.
 PUBLIC_KEY = 33
 SIGNATURE = 64
 SALT = 32
-CIPHER = 64
+MAX_PASSWORD_HASH = 200
+# Vault ciphers the password change re-encrypts: opaque to the server, bounded by their columns.
+MAX_VAULT_CIPHER = 1000
+MAX_NOTE_CIPHER = 3000
+MAX_VAULT_LIST = 50000
 MAX_KEY_ID = 2 ** 31 - 1
 STICK_ID = re.compile(r'[0-9a-fA-F-]{36}[0-9]{1,9}\Z')
 MAX_SENDER_KEY = 500
@@ -50,6 +57,21 @@ def base64_field(data, field, size):
         except (binascii.Error, ValueError):
             pass
     _fail(field, 'expected base64 of %d bytes' % size)
+
+
+def key_cipher_field(data, field='cipher'):
+    """A private-key cipher in backup format v1 or v2, as the server library defines them."""
+    value = object_body(data).get(field)
+    if isinstance(value, str) and BASE64.match(value) and key_cipher_format(value)[0] is not None:
+        return value
+    _fail(field, 'expected a key cipher in backup format v1 or v2')
+
+
+def key_salt_field(data, field='salt'):
+    value = object_body(data).get(field)
+    if isinstance(value, str) and BASE64.match(value) and is_key_salt(value):
+        return value
+    _fail(field, 'expected base64 of %d bytes' % SALT)
 
 
 def _int(value, field, maximum):
@@ -96,19 +118,31 @@ def validate_pre_key(key):
     object_body(key, 'pre_keys')
     int_field(key, 'id')
     base64_field(key, 'public', PUBLIC_KEY)
-    base64_field(key, 'cipher', CIPHER)
-    base64_field(key, 'salt', SALT)
+    key_cipher_field(key)
+    key_salt_field(key)
 
 
-def validate_signed_pre_key(key):
+def validate_signed_pre_key(key, field='signed_pre_key'):
+    object_body(key, field)
     validate_pre_key(key)
     base64_field(key, 'signature', SIGNATURE)
     timestamp_field(key, 'timestamp')
 
 
 def validate_identity_key(key):
+    """
+    An identity key upload. Since server library 1.4.0 it may embed `signed_pre_key` (activated together with the
+    identity key) and chain itself to the key it replaces with `prev_key_id` and `signature`, both or neither
+    (IDENTITY_CHAIN.md). The library checks the chain pair again; this refuses the malformed shapes first.
+    """
     validate_pre_key(key)
     timestamp_field(key, 'timestamp')
+    if key.get('signed_pre_key') is not None:
+        validate_signed_pre_key(key['signed_pre_key'])
+    chained = key.get('prev_key_id') is not None or key.get('signature') is not None
+    if chained:
+        int_field(key, 'prev_key_id')
+        base64_field(key, 'signature', SIGNATURE)
 
 
 def validate_pre_keys_upload(data):
@@ -165,8 +199,89 @@ def validate_sender_keys_upload(data, uploader_id):
 
 
 def validate_standard_sender_keys_upload(data):
+    """
+    `keys_to_upload` maps a recipient one-time id to the sealed sender key: a string (clients before 1.4.0), or an
+    object `{key, identity_key_id | identity_key_public, for_user?}` naming the recipient's identity key the
+    pairwise session was built against (server library 1.4.0).
+    """
     string_field(data, 'stick_id', 100)
     keys = data.get('keys_to_upload')
-    if not isinstance(keys, dict) or len(keys) > MAX_ID_LIST or not all(
-            isinstance(k, str) and isinstance(v, str) and 0 < len(v) <= MAX_SENDER_KEY for k, v in keys.items()):
+    if not isinstance(keys, dict) or len(keys) > MAX_ID_LIST or not all(isinstance(k, str) and 0 < len(k) <= 100 for k in keys):
         _fail('keys_to_upload', 'expected an object of sender keys')
+    for value in keys.values():
+        if isinstance(value, str):
+            if not 0 < len(value) <= MAX_SENDER_KEY:
+                _fail('keys_to_upload', 'expected an object of sender keys')
+            continue
+        object_body(value, 'keys_to_upload')
+        string_field(value, 'key', MAX_SENDER_KEY)
+        if value.get('for_user') is not None:
+            string_field(value, 'for_user', 100)
+        if value.get('identity_key_id') is None and value.get('identity_key_public') is None:
+            _fail('keys_to_upload', 'identity_key_id or identity_key_public expected')
+        if value.get('identity_key_id') is not None:
+            int_field(value, 'identity_key_id')
+        if value.get('identity_key_public') is not None:
+            base64_field(value, 'identity_key_public', PUBLIC_KEY)
+
+
+def _reencrypted_key_set(data):
+    """The three key lists of a re-encryption: every entry an id, a cipher in a known format and a 32-byte salt."""
+    object_body(data, 'keys')
+    string_field(data, 'current_pass', MAX_PASSWORD_HASH)
+    for group in ('pre_keys', 'signed_pre_keys', 'identity_keys'):
+        keys = data.get(group)
+        if not isinstance(keys, list) or len(keys) > MAX_LIST:
+            _fail(group, 'expected a list')
+        for key in keys:
+            object_body(key, group)
+            int_field(key, 'id')
+            key_cipher_field(key)
+            key_salt_field(key)
+
+
+def _vault_cipher_list(data, field, id_field='id', maximum=MAX_VAULT_CIPHER, extra=()):
+    entries = object_body(data, 'vault_cipher').get(field)
+    if not isinstance(entries, list) or len(entries) > MAX_VAULT_LIST:
+        _fail(field, 'expected a list')
+    for entry in entries:
+        object_body(entry, field)
+        _int(entry.get(id_field), field, 2 ** 63 - 1)  # File and VaultNote ids are integer columns
+        string_field(entry, 'cipher', maximum)
+        for name in extra:
+            if entry.get(name) is not None:
+                string_field(entry, name, maximum)
+
+
+def validate_change_password(data):
+    """
+    The password change: `keys` (the current password hash, the new one, its salt and the full re-encrypted key
+    set), `vault_cipher` (the re-encrypted Vault files, notes and profile picture) and `device_id`. Shapes only;
+    the library decides completeness, format consistency and the password itself.
+    """
+    object_body(data)
+    keys = object_body(data.get('keys'), 'keys')
+    _reencrypted_key_set(keys)
+    string_field(keys, 'new_pass', MAX_PASSWORD_HASH)
+    base64_field(keys, 'new_salt', SALT)
+    vault = object_body(data.get('vault_cipher'), 'vault_cipher')
+    _vault_cipher_list(vault, 'files_cipher', extra=('preview_cipher',))
+    _vault_cipher_list(vault, 'notes_cipher', maximum=MAX_NOTE_CIPHER)
+    profile = object_body(vault.get('profile'), 'profile')
+    if profile.get('profile_picture_cipher') is not None:
+        string_field(profile, 'profile_picture_cipher', MAX_VAULT_CIPHER)
+    string_field(data, 'device_id', 1000)
+
+
+def validate_upgrade_key_ciphers(data):
+    """The move of an account's key ciphers to backup format v2: the current password hash and the full key set."""
+    _reencrypted_key_set(object_body(data))
+
+
+def validate_identity_key_chain_request(params):
+    """Query parameters of the chain fetch: the user, and optionally the key the chain should end at."""
+    user_id = params.get('id')
+    if not isinstance(user_id, str) or not 0 < len(user_id) <= 100:
+        _fail('id', 'expected a user id')
+    key_id = params.get('key_id')
+    return user_id, None if key_id in (None, '') else _int(key_id, 'key_id', MAX_KEY_ID)
