@@ -113,14 +113,30 @@ class TestChangePasswordPayload(APITestCase):
         return body
 
     def test_a_v2_password_change_goes_through_and_missing_vault_rows_are_skipped(self):
+        from vault.models import File
+        kept = File.objects.create(user=self.me, cipher='old file cipher', preview_cipher='old preview', name='f', is_folder=False)
+        empty = File.objects.create(user=self.me, cipher=None, name='g', is_folder=False)
         body = self.body()
         body['vault_cipher']['notes_cipher'].append({'id': 999999, 'cipher': 'for a note that is gone'})
-        body['vault_cipher']['files_cipher'].append({'id': 999999, 'cipher': 'x', 'preview_cipher': 'y'})
+        body['vault_cipher']['files_cipher'] += [{'id': 999999, 'cipher': 'x', 'preview_cipher': 'y'},
+                                                 {'id': kept.id, 'cipher': 'new file cipher'},
+                                                 # What the app sends back for a file the engine served with a null cipher.
+                                                 {'id': empty.id, 'cipher': None}]
+        body['vault_cipher']['profile'] = {'profile_picture_cipher': None}
         response = self.client.post('/api/change-password/', body, format='json')
         self.assertEqual(response.data, {'success': True})
         self.assertTrue(User.objects.get(id='me').check_password('new_pass'))
         self.assertEqual(VaultNote.objects.get(id=self.note.id).cipher, 'new_note')
         self.assertEqual(set(PreKey.objects.filter(user=self.me).values_list('cipher', flat=True)), {V2_CIPHER})
+        kept.refresh_from_db(); empty.refresh_from_db()
+        self.assertEqual((kept.cipher, kept.preview_cipher), ('new file cipher', 'old preview'), 'a preview not resent stays')
+        self.assertIsNone(empty.cipher)
+
+    def test_an_account_with_more_prekeys_than_one_upload_can_carry_still_changes_its_password(self):
+        PreKey.objects.bulk_create([PreKey(key_id=k, public='pk', cipher='c', salt='s', user=self.me, used=True) for k in range(100, 1100)])
+        response = self.client.post('/api/change-password/', self.body(), format='json')
+        self.assertEqual(response.data, {'success': True})
+        self.assertEqual(PreKey.objects.filter(user=self.me, cipher=V2_CIPHER).count(), 1002)
 
     def test_format_problems_come_back_as_reasons_and_shape_problems_as_400(self):
         mixed = self.body()

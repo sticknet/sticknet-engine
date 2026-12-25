@@ -548,7 +548,9 @@ class ChangePassword(APIView):
                 if file is None:
                     audit_log.info('change-password: file %r of user %s is gone, skipped', entry['id'], user.id)
                     continue
-                file.cipher = entry['cipher']
+                # A null cipher is a file whose column was empty when the app fetched it: nothing to replace.
+                if entry.get('cipher') is not None:
+                    file.cipher = entry['cipher']
                 if entry.get('preview_cipher') is not None:
                     file.preview_cipher = entry['preview_cipher']
                 file.save(update_fields=['cipher', 'preview_cipher'])
@@ -557,7 +559,8 @@ class ChangePassword(APIView):
                 if note is None:
                     audit_log.info('change-password: note %r of user %s is gone, skipped', entry['id'], user.id)
                     continue
-                note.cipher = entry['cipher']
+                if entry.get('cipher') is not None:
+                    note.cipher = entry['cipher']
                 note.save(update_fields=['cipher'])
             if vault_cipher['profile'].get('profile_picture_cipher') is not None:
                 user.profile_picture.self_cipher = vault_cipher['profile']['profile_picture_cipher']

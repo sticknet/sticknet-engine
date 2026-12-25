@@ -27,6 +27,9 @@ MAX_PASSWORD_HASH = 200
 MAX_VAULT_CIPHER = 1000
 MAX_NOTE_CIPHER = 3000
 MAX_VAULT_LIST = 50000
+# A re-encryption (password change, format upgrade) must cover every stored key, and the number of PreKeys an
+# account holds is not bounded by any one upload (used ones stay until the retention job removes them).
+MAX_REENCRYPT_LIST = 100000
 MAX_KEY_ID = 2 ** 31 - 1
 STICK_ID = re.compile(r'[0-9a-fA-F-]{36}[0-9]{1,9}\Z')
 MAX_SENDER_KEY = 500
@@ -231,13 +234,25 @@ def _reencrypted_key_set(data):
     string_field(data, 'current_pass', MAX_PASSWORD_HASH)
     for group in ('pre_keys', 'signed_pre_keys', 'identity_keys'):
         keys = data.get(group)
-        if not isinstance(keys, list) or len(keys) > MAX_LIST:
+        if not isinstance(keys, list) or len(keys) > MAX_REENCRYPT_LIST:
             _fail(group, 'expected a list')
         for key in keys:
             object_body(key, group)
             int_field(key, 'id')
             key_cipher_field(key)
             key_salt_field(key)
+
+
+def _opaque_cipher(data, field, maximum):
+    """
+    A Vault cipher as the app re-encrypts it: a string bounded by its column, or null. The engine itself sends
+    null for a file whose cipher column is empty (`FetchAllVaultCipher`), and the iOS module passes it back
+    unchanged, so null is a shape the app in the stores produces; an empty string is a stored value too.
+    """
+    value = object_body(data).get(field)
+    if value is not None and not (isinstance(value, str) and len(value) <= maximum):
+        _fail(field, 'malformed')
+    return value
 
 
 def _vault_cipher_list(data, field, id_field='id', maximum=MAX_VAULT_CIPHER, extra=()):
@@ -247,10 +262,9 @@ def _vault_cipher_list(data, field, id_field='id', maximum=MAX_VAULT_CIPHER, ext
     for entry in entries:
         object_body(entry, field)
         _int(entry.get(id_field), field, 2 ** 63 - 1)  # File and VaultNote ids are integer columns
-        string_field(entry, 'cipher', maximum)
+        _opaque_cipher(entry, 'cipher', maximum)
         for name in extra:
-            if entry.get(name) is not None:
-                string_field(entry, name, maximum)
+            _opaque_cipher(entry, name, maximum)
 
 
 def validate_change_password(data):
@@ -268,8 +282,7 @@ def validate_change_password(data):
     _vault_cipher_list(vault, 'files_cipher', extra=('preview_cipher',))
     _vault_cipher_list(vault, 'notes_cipher', maximum=MAX_NOTE_CIPHER)
     profile = object_body(vault.get('profile'), 'profile')
-    if profile.get('profile_picture_cipher') is not None:
-        string_field(profile, 'profile_picture_cipher', MAX_VAULT_CIPHER)
+    _opaque_cipher(profile, 'profile_picture_cipher', MAX_VAULT_CIPHER)
     string_field(data, 'device_id', 1000)
 
 

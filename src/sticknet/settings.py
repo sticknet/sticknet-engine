@@ -1,4 +1,4 @@
-import os, requests, socket, sys
+import os, requests, socket, sys, warnings
 from socket import gethostname, gethostbyname
 import firebase_admin
 from firebase_admin import credentials
@@ -219,6 +219,10 @@ PASSWORD_BLOCK_MINUTES = 10
 # refuses to send until the user accepts. Served in the login bundle and by get-app-settings; flipping it is a config
 # change, not an app release. The release ships with "warn"; "enforce" once the new app is the one most users run.
 IDENTITY_MODE = os.environ.get('IDENTITY_MODE', 'warn')
+if IDENTITY_MODE not in ('off', 'warn', 'enforce'):
+    # A typo in the environment must not take the service down; the library would refuse the value at import.
+    warnings.warn('IDENTITY_MODE %r is not off, warn or enforce; serving warn' % IDENTITY_MODE)
+    IDENTITY_MODE = 'warn'
 
 LOGGING = {
     'version': 1,
