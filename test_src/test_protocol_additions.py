@@ -132,10 +132,19 @@ class TestFetchKeyBundle(APITestCase):
         PreKey.objects.create(key_id=77, public='pk', cipher='c', user=self.me, salt='s')
         response = self.client.post('/api/fetch-key-bundle/', {'password_hash': TEST_PASSWORD_HASH}, format='json')
         self.assertIn(77, {k['id'] for k in response.data['bundle']['pre_keys']})
-        # Another user's keys are never in it.
+        # Another user's keys are never in it: rows with ids this account does not have, one per table.
         other = user_with_password('other')
-        self.assertNotIn(other.id, {k.get('user') for k in response.data['bundle']['pre_keys']})
-        self.assertEqual(len(response.data['bundle']['identity_keys']), IdentityKey.objects.filter(user=self.me).count())
+        IdentityKey.objects.create(key_id=901, public='ik', cipher='c', user=other, salt='s', active=False, timestamp=1)
+        SignedPreKey.objects.create(key_id=902, public='spk', signature='g', cipher='c', user=other, salt='s', active=False, timestamp=1)
+        PreKey.objects.create(key_id=903, public='pk', cipher='c', user=other, salt='s')
+        response = self.client.post('/api/fetch-key-bundle/', {'password_hash': TEST_PASSWORD_HASH}, format='json')
+        bundle = response.data['bundle']
+        self.assertNotIn(901, {k['id'] for k in bundle['identity_keys']})
+        self.assertNotIn(902, {k['id'] for k in bundle['signed_pre_keys']})
+        self.assertNotIn(903, {k['id'] for k in bundle['pre_keys']})
+        self.assertEqual(len(bundle['identity_keys']), IdentityKey.objects.filter(user=self.me).count())
+        self.assertEqual(len(bundle['signed_pre_keys']), SignedPreKey.objects.filter(user=self.me).count())
+        self.assertEqual(len(bundle['pre_keys']), PreKey.objects.filter(user=self.me).count())
 
     def test_a_wrong_password_counts_and_a_blocked_account_is_refused(self):
         response = self.client.post('/api/fetch-key-bundle/', {'password_hash': 'wrong'}, format='json')
