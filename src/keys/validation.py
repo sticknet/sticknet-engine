@@ -286,6 +286,12 @@ def validate_change_password(data):
     string_field(data, 'device_id', 1000)
 
 
+def validate_key_bundle_request(data):
+    """The caller's own key bundle against the password: the login password hash."""
+    object_body(data)
+    string_field(data, 'password_hash', MAX_PASSWORD_HASH)
+
+
 def validate_upgrade_key_ciphers(data):
     """The move of an account's key ciphers to backup format v2: the current password hash and the full key set."""
     _reencrypted_key_set(object_body(data))
