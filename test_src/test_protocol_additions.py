@@ -123,12 +123,19 @@ class TestFetchKeyBundle(APITestCase):
         for key in bundle['pre_keys'] + bundle['identity_keys'] + bundle['signed_pre_keys']:
             self.assertEqual(set(key), {'id', 'public', 'cipher', 'salt'})
         self.assertEqual(User.objects.get(id='me').password_trials, 0)
-        # Not a login: the device's one-time id (its chat id) is left alone.
-        device = Device.objects.filter(user=self.me).first()
-        if device is not None:
-            before = device.chat_id
-            self.client.post('/api/fetch-key-bundle/', {'password_hash': TEST_PASSWORD_HASH}, format='json')
-            self.assertEqual(Device.objects.get(pk=device.pk).chat_id, before)
+        # Not a login: the device's one-time id (its chat id) is left alone, and no device is created.
+        device = Device.objects.create(user=self.me, device_id='d1', name='phone', chat_id='otid-before')
+        self.client.post('/api/fetch-key-bundle/', {'password_hash': TEST_PASSWORD_HASH}, format='json')
+        self.assertEqual(Device.objects.get(pk=device.pk).chat_id, 'otid-before')
+        self.assertEqual(Device.objects.filter(user=self.me).count(), 1)
+        # Keys another device added since this one logged in are part of the set: the point of the endpoint.
+        PreKey.objects.create(key_id=77, public='pk', cipher='c', user=self.me, salt='s')
+        response = self.client.post('/api/fetch-key-bundle/', {'password_hash': TEST_PASSWORD_HASH}, format='json')
+        self.assertIn(77, {k['id'] for k in response.data['bundle']['pre_keys']})
+        # Another user's keys are never in it.
+        other = user_with_password('other')
+        self.assertNotIn(other.id, {k.get('user') for k in response.data['bundle']['pre_keys']})
+        self.assertEqual(len(response.data['bundle']['identity_keys']), IdentityKey.objects.filter(user=self.me).count())
 
     def test_a_wrong_password_counts_and_a_blocked_account_is_refused(self):
         response = self.client.post('/api/fetch-key-bundle/', {'password_hash': 'wrong'}, format='json')
