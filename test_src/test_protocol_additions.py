@@ -6,6 +6,7 @@ payload checked before anything runs.
 """
 import base64
 
+from django.conf import settings
 from django.test import override_settings
 from django.utils import timezone
 from knox.models import AuthToken
@@ -101,6 +102,50 @@ class TestBackupFormatV2AtTheApi(APITestCase):
                      dict(self.full_set(V2_CIPHER, current='wrong'), current_pass=None)):
             self.assertEqual(self.client.post('/api/upgrade-key-ciphers/', body, format='json').status_code, 400, body)
         self.assertEqual(User.objects.get(id='me').password_trials, 3, 'a malformed request is not an attempt')
+
+
+class TestFetchKeyBundle(APITestCase):
+    """The caller's own full key set against the password, for a password change that must cover every key."""
+
+    def setUp(self):
+        self.me = user_with_password('me')
+        login_as(self, self.me)
+
+    def test_the_right_password_returns_the_full_set_as_login_does(self):
+        response = self.client.post('/api/fetch-key-bundle/', {'password_hash': TEST_PASSWORD_HASH}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data['verified'])
+        bundle = response.data['bundle']
+        self.assertEqual(set(bundle), {'identity_keys', 'signed_pre_keys', 'pre_keys'})
+        self.assertEqual({k['id'] for k in bundle['pre_keys']}, set(PreKey.objects.filter(user=self.me).values_list('key_id', flat=True)))
+        self.assertEqual({k['id'] for k in bundle['identity_keys']}, set(IdentityKey.objects.filter(user=self.me).values_list('key_id', flat=True)))
+        self.assertEqual({k['id'] for k in bundle['signed_pre_keys']}, set(SignedPreKey.objects.filter(user=self.me).values_list('key_id', flat=True)))
+        for key in bundle['pre_keys'] + bundle['identity_keys'] + bundle['signed_pre_keys']:
+            self.assertEqual(set(key), {'id', 'public', 'cipher', 'salt'})
+        self.assertEqual(User.objects.get(id='me').password_trials, 0)
+        # Not a login: the device's one-time id (its chat id) is left alone.
+        device = Device.objects.filter(user=self.me).first()
+        if device is not None:
+            before = device.chat_id
+            self.client.post('/api/fetch-key-bundle/', {'password_hash': TEST_PASSWORD_HASH}, format='json')
+            self.assertEqual(Device.objects.get(pk=device.pk).chat_id, before)
+
+    def test_a_wrong_password_counts_and_a_blocked_account_is_refused(self):
+        response = self.client.post('/api/fetch-key-bundle/', {'password_hash': 'wrong'}, format='json')
+        self.assertEqual(response.data, {'verified': False, 'blocked': False, 'block_time': 0})
+        self.assertEqual(User.objects.get(id='me').password_trials, 1)
+        self.me.password_trials = settings.PASSWORD_MAX_ATTEMPTS
+        self.me.password_block_time = timezone.now()
+        self.me.save()
+        response = self.client.post('/api/fetch-key-bundle/', {'password_hash': TEST_PASSWORD_HASH}, format='json')
+        self.assertFalse(response.data['verified'])
+        self.assertTrue(response.data['blocked'])
+
+    def test_the_shape_is_checked_and_a_login_token_is_not_enough(self):
+        self.assertEqual(self.client.post('/api/fetch-key-bundle/', {}, format='json').status_code, 400)
+        self.assertEqual(self.client.post('/api/fetch-key-bundle/', {'password_hash': 7}, format='json').status_code, 400)
+        self.client.credentials()
+        self.assertEqual(self.client.post('/api/fetch-key-bundle/', {'password_hash': TEST_PASSWORD_HASH}, format='json').status_code, 401)
 
 
 class TestChangePasswordPayload(APITestCase):

@@ -11,7 +11,7 @@ from users.models import User, Device, LimitedAccessToken, NotAnAttempt
 from groups.models import Group
 from sticknet.permissions import LimitedAccessPermission
 from users.serializers import UserSerializer
-from stick_protocol.models import DecryptionSenderKey, PendingKey
+from stick_protocol.models import DecryptionSenderKey, PendingKey, IdentityKey, SignedPreKey, PreKey
 from stick_protocol.stick_protocol import KeyIdConflict, InvalidKeyCipher, InvalidSenderKeyUpload, InvalidIdentityKeyChain
 from vault.models import File, VaultNote
 from firebase_admin import auth
@@ -355,6 +355,38 @@ class FetchIdentityKeyChain(APIView):
         if not result.get('exists', True):
             return Response(status=status.HTTP_404_NOT_FOUND)
         return Response(result)
+
+
+class FetchKeyBundle(APIView):
+    """
+    The caller's own stored key ciphers (`identity_keys`, `signed_pre_keys`, `pre_keys`, each row `id`, `public`,
+    `cipher`, `salt`), against the current password hash. A password change must re-encrypt every key the server
+    holds, not the keys this device has (another device may have added some since this one logged in), so the
+    client fetches the full set here first (server library 1.4.0, `process_reencrypted_keys`). Nothing of login's
+    side effects: no sender keys or DSKs, and the device's one-time id is not renewed.
+
+    Runs under the account's password lockout, like login and verify-password, and keeps verify-password's shape:
+    `{'verified': True, 'bundle': ...}` or `{'verified': False, 'blocked', 'block_time'}`.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        validation.validate_key_bundle_request(request.data)
+
+        def verify(locked_user):
+            if not locked_user.check_password(request.data['password_hash']):
+                return None
+            rows = lambda model: [{'id': key.key_id, 'public': key.public, 'cipher': key.cipher, 'salt': key.salt}
+                                  for key in model.objects.filter(user=locked_user).order_by('key_id')]
+            return {'identity_keys': rows(IdentityKey), 'signed_pre_keys': rows(SignedPreKey), 'pre_keys': rows(PreKey)}
+
+        outcome, block_time, bundle = request.user.password_attempt(verify)
+        if outcome == 'blocked':
+            return Response({'verified': False, 'blocked': True, 'block_time': block_time})
+        if outcome == 'failed':
+            audit_log.warning('fetch-key-bundle refused user=%s reason=wrong_password', request.user.id)
+            return Response({'verified': False, 'blocked': block_time > 0, 'block_time': block_time})
+        return Response({'verified': True, 'bundle': bundle})
 
 
 class UpgradeKeyCiphers(APIView):
