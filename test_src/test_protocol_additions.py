@@ -322,6 +322,14 @@ class TestIdentityKeyRotationAtTheApi(APITestCase):
         self.assertEqual([entry['id'] for entry in response.data['chain']], [1, 2])
         self.assertEqual(response.data['chain'][1]['signature'], SIG)
         self.assertEqual([e['id'] for e in self.client.get('/api/fetch-ik-chain/?id=me&key_id=1').data['chain']], [1])
+        # The keys the chain does not reach travel beside it (server library 1.4.1): none here, key 1 is the root.
+        self.assertEqual(response.data['prior_identity_keys'], [])
+        login_as(self, self.me)
+        self.client.post('/api/update-active-ik/', dict(self.ik, id=3, public=PUB2), format='json')  # an older client restarts the chain
+        login_as(self, other)
+        response = self.client.get('/api/fetch-ik-chain/?id=me')
+        self.assertEqual(([e['id'] for e in response.data['chain']], [k['id'] for k in response.data['prior_identity_keys']]), ([3], [1, 2]))
+        self.assertEqual(set(response.data['prior_identity_keys'][0]), {'id', 'public', 'timestamp'})
         self.assertEqual(self.client.get('/api/fetch-ik-chain/?id=me&key_id=x').status_code, 400)
         self.assertEqual(self.client.get('/api/fetch-ik-chain/').status_code, 400)
         self.assertEqual(self.client.get('/api/fetch-ik-chain/?id=nobody').status_code, 404)
@@ -342,6 +350,13 @@ class TestIdentityKeyRotationAtTheApi(APITestCase):
         self.assertEqual((bundle['identity_key_id'], [e['id'] for e in bundle['identity_key_chain']]), (2, [1, 2]))
         bundles = self.client.post('/api/fetch-pkbs/', {'users_id': ['me']}, format='json').data['bundles']
         self.assertEqual([e['id'] for e in bundles['me']['identity_key_chain']], [1, 2])
+        self.assertEqual((bundle['prior_identity_keys'], bundles['me']['prior_identity_keys']), ([], []))
+        login_as(self, self.me)
+        self.client.post('/api/update-active-ik/', dict(self.ik, id=3, public=PUB2), format='json')
+        login_as(self, other)
+        self.assertEqual([k['id'] for k in self.client.get('/api/fetch-pkb/?id=me').data['prior_identity_keys']], [1, 2])
+        bundles = self.client.post('/api/fetch-pkbs/', {'users_id': ['me']}, format='json').data['bundles']
+        self.assertEqual([k['id'] for k in bundles['me']['prior_identity_keys']], [1, 2])
 
 
 class TestStandardSenderKeysNameTheIdentityKey(APITestCase):
